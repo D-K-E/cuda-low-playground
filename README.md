@@ -7,6 +7,15 @@ listing) and a CV line that the deliverable backs up.
 Planned to become its own public repo; each module folder is self-contained so it can be
 moved out one at a time.
 
+## Start here: [drills/](drills/README.md)
+
+26 small drills, one idea each (coalescing, warp shuffles, CUDA graphs, stream and in-kernel
+load balancing, register-blocked GEMM, fused epilogues, batch-1 GEMV, fused tiny MLP, online
+softmax, fp16/int8, Tensor Cores, tree ensembles, SSM scans, latency microbenchmarks, a PyTorch
+custom op, Triton). Each has a stub, a checked solution, and timings against the speed limit. They
+run on Colab's T4 (`colab/drills.ipynb`) or anywhere with nvcc (`make 07`, `make verify`). The
+modules below are the longer deep dives.
+
 ## Hardware
 
 Two machines, chosen per step:

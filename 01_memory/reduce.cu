@@ -1,9 +1,9 @@
 // reduce: sum n floats; times each version and prints effective bandwidth.
 // Usage: ./reduce [n]   (default 2^24)
 #include "../common/check.cuh"
+#include <cooperative_groups.h>
 #include <cstdlib>
 #include <vector>
-#include <cooperative_groups.h>
 
 // v0: one atomicAdd per element. Correct and slow: the baseline.
 __global__ void reduce_v0(const float *in, float *out, int n) {
@@ -215,7 +215,7 @@ __global__ void reduce_v8b(const float *in, float *out, int n) {
   if (warp_id == 0) {
     float bsum = 0.f;
     int stride = warp_size;
-    int warp_nb = (blockDim.x + warp_size -1) / warp_size;
+    int warp_nb = (blockDim.x + warp_size - 1) / warp_size;
 
     // each warp lane contains the partial sum
     for (size_t woffset = lane; woffset < warp_nb; woffset += stride) {
@@ -233,6 +233,122 @@ __global__ void reduce_v8b(const float *in, float *out, int n) {
   }
 
   // write it per block
+}
+
+template <size_t NbWarpPerBlock>
+__global__ void reduce_v8c(const float *in, float *out, int n) {
+  // shape of the kernel
+  const int warp_size = 32;
+  static_assert(warp_size == NbWarpPerBlock,
+                "number of warps in a block should match the number of threads "
+                "inside a warp");
+
+  // grid stride to load to registers of each warp
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  int stride = gridDim.x * blockDim.x;
+  float s = 0.f;
+  for (int i = tid; i < n; i += stride) {
+    s += in[i];
+  }
+
+  // from warp to lead lane
+  auto tg = cg::this_thread_block();
+  auto g = cg::tiled_partition<warp_size>(tg);
+  for (size_t warp_offset = warp_size / 2; warp_offset > 0; warp_offset /= 2) {
+    s += g.shfl_down(s, warp_offset);
+  }
+
+  // from lead lane to shared memory so that threads in the block can access
+  // it
+  __shared__ float warp_sums[NbWarpPerBlock];
+  int lane = threadIdx.x % warp_size;
+  const int warp_id = threadIdx.x / warp_size;
+  if (lane == 0) {
+    warp_sums[warp_id] = s;
+  }
+
+  // sync
+  cg::sync(tg);
+
+  // access to shared memory per lane
+  // lane in
+  if (warp_id == 0) {
+    float bsum = 0.f;
+    int nb_warps = blockDim.x / warp_size;
+    int warp_stride = warp_size;
+    for (size_t i = lane; i < nb_warps; i += warp_stride) {
+      bsum += warp_sums[i];
+    }
+
+    // now move bsum to lead lane
+    for (int warp_offset = warp_size / 2; warp_offset > 0; warp_offset /= 2) {
+      bsum += g.shfl_down(bsum, warp_offset);
+    }
+
+    // store to out
+    if (lane == 0) {
+      out[lane] = bsum;
+    }
+  }
+}
+
+template <size_t NbWarpPerBlock>
+__global__ void reduce_v8d(const float *in, float *out, int n) {
+  // shape of the algorithm
+  // assuming nb warp per block matches to nb lanes in a warp
+  const int warp_size = 32;
+  static_assert(warp_size == NbWarpPerBlock);
+
+  // grid stride to load data to warps
+  int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  int stride = blockDim.x * gridDim.x;
+  float s = 0.f;
+  for (size_t i = tid; i < n; i += stride) {
+    s += in[i];
+  }
+
+  // sum the warp and shuffle the result to first lane
+  auto block = cg::this_thread_block();
+  auto g = cg::tiled_partition<warp_size>(block);
+  for (size_t warp_offset = warp_size / 2; warp_offset > 0; warp_offset /= 2) {
+    s += g.shfl_down(s, warp_offset);
+  }
+
+  // assign warp's sum to shared memory
+  __shared__ float warp_sums[NbWarpPerBlock];
+  int lane = g.thread_rank();
+  int warp_id = threadIdx.x / warp_size;
+  if (lane == 0) {
+    warp_sums[warp_id] = s;
+  }
+
+  // sync
+  cg::sync(block);
+
+  // use the lane index to access shared memory using block stride
+  if (warp_id == 0) {
+
+    float bsum = 0.f;
+    int stride = warp_size;
+    int warp_nb = (blockDim.x + warp_size - 1) / warp_size;
+
+    for (size_t j = lane; j < warp_nb; i += stride) {
+      bsum += warp_sums[j];
+    }
+
+    for (size_t i = warp_size / 2; i > 0; i /= 2) {
+      bsum += g.shfl_down(bsum, i);
+    }
+    if (lane == 0) {
+      atomicAdd(out, bsum);
+
+      // or if out is block sized
+      // out[blockIdx.x] = bsum
+    }
+
+  }
+
+  // assign to out
 }
 
 // TODO v1..v6: see README.md. Each is a kernel plus a run_vN launcher below.
