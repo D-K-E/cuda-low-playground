@@ -30,7 +30,10 @@ int roundup(int x, int g) { return (x + g - 1) / g * g; }
 
 int blocks_per_sm(SmLimits sm, int threads, int regs_per_thread, int smem_per_block) {
     // TODO: implement (see TASK in the header)
-    return 0;
+    auto regs_per_warp = roundup(regs_per_thread * 32, 256);
+    auto warps_that_fit = sm.regs / regs_per_warp;
+    auto warps_per_block = std::ceil(threads / 32);
+    return warps_per_block / warps_that_fit;
 }
 
 double occupancy(SmLimits sm, int threads, int blocks) {
