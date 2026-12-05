@@ -86,20 +86,43 @@ __global__ void transpose_tiled(const float *in, float *out, int R, int C) {
   int block_col = blockIdx.x * nb_cols_spanned_by_each_block;
   int block_row = blockIdx.y * nb_rows_spanned_by_each_block;
 
-  __shared__ float
-      tile[nb_rows_spanned_by_each_block * (nb_cols_spanned_by_each_block + 1)];
+  constexpr int TILE_COLS = nb_cols_spanned_by_each_block + 1;
+
+  __shared__ float tile[nb_rows_spanned_by_each_block * TILE_COLS];
+
   // coalesced read from global into tile
+
   // the for loop works here because block spans more data than its thread
   // arrangement, the i+=blockDim.y enables us to mirror the thread behaviour
   // of this block in parts of the data region that is not directly covered by
-  // the thread index. This assumes 
+  // the thread index. This assumes
   // nb_rows_spanned_by_each_block % blockDim.y == 0
   for (size_t i = 0; i < nb_rows_spanned_by_each_block; i += blockDim.y) {
-    
+    int tile_r = threadIdx.y + i;
+    int tile_c = threadIdx.x;
+    int in_r = block_row + tile_r;
+    int in_c = block_col + tile_c;
+    if (in_r < R && in_c < C) {
+      tile[tile_r * TILE_COLS + tile_c] = in[in_r * C + in_c];
+    }
   }
   // sync
   __syncthreads();
   // coalesced write into out from tile
+
+  // the row indices from previous loop became col indices
+  for (size_t i = 0; i < nb_rows_spanned_by_each_block; i += blockDim.y) {
+    // tile rows are columns now
+    int tile_c = threadIdx.y + i;
+    int tile_r = threadIdx.x;
+    float tile_value = tile[tile_r * TILE_COLS + tile_c];
+    // number of spanned rows spanned by the tile correspond to columns now
+    int out_c = block_row + tile_r; // increases with threadIdx.x
+    int out_r = block_col + tile_c; // increases with threadIdx.y
+    if (out_r < C && out_c < R) {
+      out[out_r * R + out_c] = tile_value;
+    }
+  }
 }
 
 int main() {
