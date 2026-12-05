@@ -36,7 +36,7 @@
 
 namespace cg = cooperative_groups;
 
-__device__ float warp_sum(float v) {
+__device__ float _warp_sum(float v) {
   // TODO: implement (see TASK in the header)
   float s = v;
   auto block = cg::this_thread_block();
@@ -48,15 +48,26 @@ __device__ float warp_sum(float v) {
   return v;
 }
 
+static const int TILE_SIZE = 32;
+__device__ float warp_sum(float v) {
+  float s = v;
+  auto block = cg::this_thread_block();
+  auto g = cg::tiled_partition<TILE_SIZE>(block);
+  for (size_t warp_offset = TILE_SIZE / 2; warp_offset > 0; warp_offset /= 2) {
+    s += g.shfl_down(s, warp_offset);
+  }
+  return s;
+}
+
 // Requires blockDim.x to be a multiple of 32 (at most 1024). The result is
 // valid in thread 0.
-__device__ float block_sum(float v) {
+__device__ float _block_sum(float v) {
   // TODO: implement (see TASK in the header)
   constexpr int max_number_of_threads_per_block = 1024;
   constexpr int warp_size = 32;
   constexpr int max_nb_warps_per_block =
       max_number_of_threads_per_block / warp_size;
-  __shared__ float warp_sums[max_number_of_threads_per_block];
+  __shared__ float warp_sums[max_nb_warps_per_block];
 
   //
   int warp_id = threadIdx.x / warp_size;
@@ -75,13 +86,44 @@ __device__ float block_sum(float v) {
 
   // block stride
   float bsum = 0.f;
-  const int block_stride = max_nb_warps_per_block;
-  const int length = blockDim.x / block_stride;
-  for (size_t i = 0; i < length; i += block_stride) {
+  const int num_warps = blockDim.x / warp_size;
+  for (size_t i = lane_id; i < num_warps; i += warp_size) {
     bsum += warp_sums[i];
   }
   bsum = warp_sum(bsum);
   return bsum;
+}
+
+__device__ float block_sum(float v) {
+  // shape of the algorithm
+
+  auto block = cg::this_thread_block();
+
+  // these are assumptions
+  constexpr int warp_size = TILE_SIZE;
+  constexpr int max_number_of_warps_per_block = TILE_SIZE;
+
+  // do warp sum and store it to first lane
+  v = warp_sum(v);
+
+  // store first lane to shared memory
+  const int warp_id = threadIdx.x / warp_size;
+  const int lane_id = threadIdx.x % warp_size;
+
+  __shared__ float warp_sums[max_number_of_warps_per_block];
+  if (lane_id == 0) {
+    warp_sums[warp_id] = v;
+  }
+  // sync
+  cg::sync(block);
+  // sum elements of shared memory
+  float bsum = 0.f;
+  const int number_of_warps_per_block = blockDim.x / warp_size;
+  for (size_t i = lane_id; i < number_of_warps_per_block; i += warp_size) {
+    bsum += warp_sums[i];
+  }
+  v = warp_sum(bsum);
+  return v;
 }
 
 // Given: grid-stride accumulate, block reduce, one atomic per block.
