@@ -29,7 +29,23 @@ import numpy as np
 
 def benchmark(fn, warmup: int = 10, runs: int = 100) -> dict:
     # TODO: implement (see TASK in the header)
-    return {}
+    for value in range(warmup):
+        fn()
+    times = []
+    for value in range(runs):
+        t0 = time.perf_counter_ns()
+        fn()
+        times.append((time.perf_counter_ns() - t0) / 1e6)  # for ns to ms
+    #
+    arr = np.array(times)
+    return {
+        "runs": runs,
+        "mean_ms": arr.mean(),
+        "std_ms": arr.std(),
+        "p50_ms": np.percentile(arr, 0.5),
+        "p90_ms": np.percentile(arr, 0.9),
+        "p99_ms": np.percentile(arr, 0.99),
+    }
 
 
 def test_counts_warmup_and_runs():
@@ -40,7 +56,10 @@ def test_counts_warmup_and_runs():
 
     r = benchmark(fn, warmup=5, runs=40)
     assert calls["n"] == 45, f"warm-up runs plus timed runs: called {calls['n']} times"
-    assert set(r) == {"runs", "mean_ms", "std_ms", "p50_ms", "p90_ms", "p99_ms"} and r["runs"] == 40, f"got {r}"
+    assert (
+        set(r) == {"runs", "mean_ms", "std_ms", "p50_ms", "p90_ms", "p99_ms"}
+        and r["runs"] == 40
+    ), f"got {r}"
 
 
 def test_percentiles_see_the_tail():
@@ -51,9 +70,15 @@ def test_percentiles_see_the_tail():
         time.sleep(0.004 if k["i"] % 20 == 0 else 0.0005)
 
     r = benchmark(fn, warmup=0, runs=100)
-    assert 0 < r["p50_ms"] <= r["p90_ms"] <= r["p99_ms"] and r["std_ms"] >= 0, f"got {r}"
-    assert r["p99_ms"] > 3.0 and r["p50_ms"] < 2.0, f"p50 {r['p50_ms']:.2f} ms, p99 {r['p99_ms']:.2f} ms"
-    print(f"  5% slow calls: mean {r['mean_ms']:.2f} ms, p50 {r['p50_ms']:.2f}, p99 {r['p99_ms']:.2f}")
+    assert 0 < r["p50_ms"] <= r["p90_ms"] <= r["p99_ms"] and r["std_ms"] >= 0, (
+        f"got {r}"
+    )
+    assert r["p99_ms"] > 3.0 and r["p50_ms"] < 2.0, (
+        f"p50 {r['p50_ms']:.2f} ms, p99 {r['p99_ms']:.2f} ms"
+    )
+    print(
+        f"  5% slow calls: mean {r['mean_ms']:.2f} ms, p50 {r['p50_ms']:.2f}, p99 {r['p99_ms']:.2f}"
+    )
 
 
 def test_gpu_eager_vs_cuda_graph():
@@ -92,11 +117,15 @@ def test_gpu_eager_vs_cuda_graph():
 
     replay()
     with torch.no_grad():
-        assert torch.allclose(static_y, model(x), atol=1e-5), "the graph computes the same output"
+        assert torch.allclose(static_y, model(x), atol=1e-5), (
+            "the graph computes the same output"
+        )
     for name, fn in (("eager", eager), ("CUDA graph", replay)):
         r = benchmark(fn, warmup=50, runs=500)
-        print(f"  batch 1, 8 x Linear(256): {name:10s} p50 {1e3 * r['p50_ms']:6.1f} us  "
-              f"p99 {1e3 * r['p99_ms']:6.1f} us  std {1e3 * r['std_ms']:5.1f} us")
+        print(
+            f"  batch 1, 8 x Linear(256): {name:10s} p50 {1e3 * r['p50_ms']:6.1f} us  "
+            f"p99 {1e3 * r['p99_ms']:6.1f} us  std {1e3 * r['std_ms']:5.1f} us"
+        )
 
 
 if __name__ == "__main__":
