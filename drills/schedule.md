@@ -132,10 +132,10 @@ Mark each drill **done**, **R** (needed the solution; repeat it later), or
 
 | day | drills | status |
 |---|---|---|
-| 1 | 01 03 05 · 02 | |
-| 2 | 06 08 09 · 07 40 | |
-| 3 | 11 12 13 · 10 56 | |
-| 4 | 15 17 18 · 16 58 | |
+| 1 | 01 03 05 · 02 | done |
+| 2 | 06 08 09 · 07 40 | done (not checked) |
+| 3 | 11 12 13 · 10 56 | done (not checked) |
+| 4 | 15 17 18 · 16 58 | done 15 |
 | 5 | 59 24 55 · 23 57 | |
 | 6 | 14 19 61 · 20 | |
 | 7 | 04 21 22 25 · 26 | |

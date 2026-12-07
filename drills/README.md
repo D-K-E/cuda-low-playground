@@ -1,6 +1,6 @@
-# Drills: 61 small exercises, one idea each (01-26 CUDA, 27-54 graph compiler, deployment, quantization, 55-61 gaps)
+# Drills: 67 small exercises (01-26 CUDA, 27-54 graph compiler, deployment, quantization, 55-61 gaps, 62-67 fix-it)
 
-The 12-day plan to go through all of them, and what to do when a day is missed: [schedule.md](schedule.md).
+**Short plan to 17 December: [PLAN.md](PLAN.md).** The longer 12-day plan over everything: [schedule.md](schedule.md).
 
 Each drill asks for **one or two functions** (usually a kernel body) that show one idea. Every file
 starts with:
@@ -144,6 +144,13 @@ and run is `make verify` on Colab: run it once before you start.
 | 59 | ncu_profile | Nsight Compute counters: GB/s, sectors/request, lanes/instruction | **profile and benchmark** | 20 |
 | 60 | tensorrt_engine | ONNX → fp32/fp16 engine, dynamic batch, fused layers, latency | TensorRT | 20 |
 | 61 | lightgbm_to_gpu | real LightGBM dump → flat arrays, exact match, then GPU | tree models (LightGBM) | 20 |
+| | **Fix it: working but slow code. No recipe: floor, guess, change, measure. Hints at the bottom of each file** | | | |
+| 62 | fix_row_stats | per-row mean/max; ≥2x | "optimize this kernel" | 45 |
+| 63 | fix_total_sum | sum of 2^24 floats; ≥10x | "why is this so slow" | 45 |
+| 64 | fix_sync_in_loop | time-stepping loop that syncs every step; ≥2x | host-side latency | 30 |
+| 65 | fix_transpose | naive transpose; ≥1.5x, vs a plain copy | the classic | 45 |
+| 66 | fix_fuse_elementwise | refactor 3 kernels + temporaries into 1; ≥2.5x | refactoring + fusion | 30 |
+| 67 | fix_rolling_zscore (Python, CPU) | loop-heavy function; ≥20x, same results | "optimize this function" | 30 |
 
 **Order for an interview with little time:** first the drills behind CV lines (03, 02, 11, 12, 06,
 08, 09, 23, 24), then the job-specific ones (13, 14, 19, 20, 21, 22), then numerics (15, 16, 17, 18),

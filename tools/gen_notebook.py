@@ -8,7 +8,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SECTIONS = {1: "CUDA kernels", 25: "PyTorch / Triton bridges", 27: "Graph passes (numpy IR)",
             33: "torch.fx, ONNX surgery, ONNX Runtime", 40: "Latency measurement",
             41: "Compiler passes: fusion, memory planning, schedules", 47: "Quantization",
-            55: "SIMT, batching, numerics, tensor-core utilization, profiling, TensorRT, LightGBM"}
+            55: "SIMT, batching, numerics, tensor-core utilization, profiling, TensorRT, LightGBM",
+            62: "Fix it: working but slow code, you find what is wrong and make it fast"}
 EXTRA = {60: "!pip install -q tensorrt   # once per Colab session (large)\n"}
 
 

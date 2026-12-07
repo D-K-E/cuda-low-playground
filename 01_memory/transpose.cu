@@ -28,8 +28,110 @@ __global__ void transpose_naive(const float *in, float *out, int width,
 }
 
 template <size_t Tile>
-__global__ void transpose_shared(const float *in, float *out, int width,
-                                 int height);
+__global__ void transpose_shared(const float *__restrict__ in,
+                                 float *__restrict__ out, int width,
+                                 int height) {
+  // shape of the algorithm
+
+  // find block start
+  constexpr int nb_cols_spanned_by_block = Tile;
+  constexpr int nb_rows_spanned_by_block = Tile;
+  int block_start_row = blockIdx.y * nb_rows_spanned_by_block;
+  int block_start_col = blockIdx.x * nb_cols_spanned_by_block;
+
+  // initialize tile
+  constexpr int tile_row = nb_rows_spanned_by_block;
+  constexpr int tile_col = nb_cols_spanned_by_block + 1;
+  __shared__ float tile[tile_row * tile_col];
+
+  auto block = cg::this_thread_block();
+
+  // iterate over the block dimension and pick rows
+  for (size_t i = 0; i < nb_rows_spanned_by_block; i += blockDim.y) {
+    // this is possible because of the assumptions Tile % blockDim.y == 0 and
+    // blockDim.x == Tile
+    int t_r = i + threadIdx.y;
+    int t_c = threadIdx.x;
+    int block_row = block_start_row + t_r;
+    int block_col = block_start_col + t_c;
+    // store data region spanned by the block to shared memory
+    if (block_row < height && block_col < width) {
+      auto block_val = in[block_row * width + block_col];
+      tile[t_r * tile_col + t_c] = block_val;
+    }
+  }
+  // sync
+  cg::sync(block);
+
+  // write the data region in shared memory out using reversed indices
+  // in[R][C] == out[C][R]
+  // tile[r][c] must be read as tile[c][r]
+
+  for (size_t i = 0; i < nb_rows_spanned_by_block; i += blockDim.y) {
+    int t_r = i + threadIdx.y;
+    int t_c = threadIdx.x;
+    // row stride is tile_col (the row length), same as in the load phase. The
+    // +1 padding in tile_col is what makes this column read bank-conflict-free.
+    float tile_value = tile[t_c * tile_col + t_r];
+    int out_row = block_start_col + t_r;
+    int out_col = block_start_row + t_c;
+    if (out_row < width && out_col < height) {
+      out[out_row * height + out_col] = tile_value;
+    }
+  }
+}
+
+template <size_t Tile>
+__global__ void transpose_shared_v2(const float *__restrict__ in,
+                                    float *__restrict__ out, int width,
+                                    int height) {
+  // shape of the algorithm
+
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int nb_cols_spanned_by_block = Tile;
+
+  // find the start of the data region spanned by the block
+  int block_start_row = blockIdx.y * nb_rows_spanned_by_block;
+  int block_start_col = blockIdx.x * nb_cols_spanned_by_block;
+
+  // shared memory
+  __shared__ float
+      tile[nb_rows_spanned_by_block * (nb_cols_spanned_by_block + 1)];
+
+  // iterate over data region by row using blockDim.y stride
+  for (size_t i = 0; i < nb_rows_spanned_by_block; i += blockDim.y) {
+    int tile_r = i + threadIdx.y;
+    int tile_c = threadIdx.x;
+    int in_r = block_start_row + tile_r;
+    int in_c = block_start_col + tile_c;
+    // load data region to shared memory
+    if (in_r < height && in_c < width) {
+      tile[tile_r * (nb_cols_spanned_by_block + 1) + tile_c] =
+          in[in_r * width + in_c];
+    }
+  }
+  auto block = cg::this_thread_block();
+
+  // sync
+  cg::sync(block);
+
+  // write data region to out
+  // in[R][C] == out[C][R]
+  // tile[r][c] = tile[c][r]
+  for (size_t i = 0; i < nb_rows_spanned_by_block; i += blockDim.y) {
+    int tile_r = threadIdx.y + i;
+    int tile_c = threadIdx.x;
+    // basically we give up coalesced access to tile to achieve coalesced
+    // access at global
+    float tile_value = tile[tile_c * (nb_cols_spanned_by_block + 1) + tile_r];
+
+    int out_r = block_start_col + tile_r;
+    int out_c = block_start_row + tile_c;
+    if (out_r < width && out_c < height) {
+      out[out_r * height + out_c] = tile_value;
+    }
+  }
+}
 
 // TODO v1..v6: see README.md. Each is a kernel plus a run_vN launcher below.
 
