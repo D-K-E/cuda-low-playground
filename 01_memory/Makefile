@@ -1,6 +1,6 @@
 include ../common/arch.mk
 NVCCFLAGS := -O3 -arch=$(ARCH) -lineinfo -std=c++17
-BINS := reduce $(if $(wildcard transpose.cu),transpose)
+BINS := reduce $(if $(wildcard transpose.cu),transpose) $(if $(wildcard gemm.cu),gemm)
 
 all: $(BINS)
 
@@ -8,6 +8,6 @@ all: $(BINS)
 	nvcc $(NVCCFLAGS) $< -o $@
 
 clean:
-	rm -f reduce transpose
+	rm -f reduce transpose gemm
 
 .PHONY: all clean
