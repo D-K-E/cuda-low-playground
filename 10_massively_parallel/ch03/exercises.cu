@@ -148,13 +148,27 @@ static LaunchConfig run_matmul_col(const float *M, const float *N, float *P,
 //    The host stub takes exactly the four parameters of the exercise (it also
 //    returns the configuration it used, so the harness can report it).
 // ---------------------------------------------------------------------------
-__global__ void matvec_kernel(float *a, const float *B, const float *c, int n) {
+__global__ void matvec_kernel(float *__restrict__ a,
+                              const float *__restrict__ B,
+                              const float *__restrict__ c, int n) {
   // TODO
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float s = 0.f;
+    for (size_t j = 0; j < n; j++) {
+      s += B[i * n + j] * c[j];
+    }
+    a[i] = s;
+  }
 }
 
 // a, B, c are DEVICE pointers; n is the number of elements in each dimension.
 LaunchConfig matvec(float *a, const float *B, const float *c, int n) {
-  LaunchConfig cfg{dim3(1), dim3(1)}; // TODO: grid and block for n threads
+  constexpr int threads = 32;
+  dim3 block(threads, 1, 1);
+  auto g = ceil_div(n, threads);
+  dim3 grid(g, 1, 1);
+  LaunchConfig cfg{grid, block}; // TODO: grid and block for n threads
   matvec_kernel<<<cfg.grid, cfg.block>>>(a, B, c, n);
   return cfg;
 }
