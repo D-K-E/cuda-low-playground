@@ -70,6 +70,60 @@ __global__ void gemm_tiled(const float *A, const float *B, float *C, int M,
   }
 }
 
+template <int Tile>
+__global__ void gemm_tiled_v2(const float *__restrict__ A,
+                              const float *__restrict__ B,
+                              float *__restrict__ C, int M, int N, int K) {
+  // shape of the algorithm
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int nb_cols_spanned_by_block = Tile;
+  constexpr int tile_stride = Tile + 1;
+  __shared__ float tile_a[nb_rows_spanned_by_block * tile_stride];
+  __shared__ float tile_b[nb_rows_spanned_by_block * tile_stride];
+
+  int block_a_row = blockIdx.y * nb_rows_spanned_by_block;
+  int block_b_col = blockIdx.x * nb_cols_spanned_by_block;
+  auto block = cg::this_thread_block();
+
+  float acc = 0.f;
+
+  for (size_t k = 0; k < K; k += nb_cols_spanned_by_block) {
+    int a_row = block_a_row + threadIdx.y;
+    int a_col = k + threadIdx.x;
+    int b_row = k + threadIdx.y;
+    int b_col = block_b_col + threadIdx.x;
+    // load A[M][K] to tile_a[r][c]
+    if (a_row < M && a_col < K) {
+      tile_a[threadIdx.y * tile_stride + threadIdx.x] = A[a_row * K + a_col];
+    }
+    // load B[K][N] to tile_b[r][c]
+    if (b_row < K && b_col < N) {
+      tile_b[threadIdx.y * tile_stride + threadIdx.x] = B[b_row * N + b_col];
+    }
+
+    // sync
+    cg::sync(block);
+    // do the accumulation op with tiles
+    for (size_t j = 0; j < nb_cols_spanned_by_block; j++) {
+      int ta_r = threadIdx.y;
+      int ta_c = j;
+      int tb_r = j;
+      int tb_c = threadIdx.x;
+      acc +=
+          tile_a[ta_r * tile_stride + ta_c] * tile_b[tb_r * tile_stride + tb_c];
+    }
+    // sync
+    cg::sync(block);
+  }
+
+  // assign to C
+  int row_c = block_a_row + threadIdx.y;
+  int col_c = block_b_col + threadIdx.x;
+  if (row_c < M && col_c < N) {
+    C[row_c * N + col_c] = acc;
+  }
+}
+
 // Launcher: one thread per element of C, one (Tile x Tile) block per C tile.
 // Tile * Tile threads per block, so Tile <= 32.
 template <int Tile>
@@ -99,8 +153,10 @@ static bool check_shape(int M, int N, int K) {
       want(size_t(M) * N);
   // Small integers: every product and partial sum is exact in float, so the
   // result can be compared exactly in any summation order.
-  for (size_t i = 0; i < hA.size(); ++i) hA[i] = float(int(i % 5) - 2);
-  for (size_t i = 0; i < hB.size(); ++i) hB[i] = float(int(i % 7) - 3);
+  for (size_t i = 0; i < hA.size(); ++i)
+    hA[i] = float(int(i % 5) - 2);
+  for (size_t i = 0; i < hB.size(); ++i)
+    hB[i] = float(int(i % 7) - 3);
   gemm_cpu(hA, hB, want, M, N, K);
 
   float *dA, *dB, *dC;
@@ -111,13 +167,15 @@ static bool check_shape(int M, int N, int K) {
                    cudaMemcpyHostToDevice));
   CHECK(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(float),
                    cudaMemcpyHostToDevice));
-  CHECK(cudaMemset(dC, 0xFF, hC.size() * sizeof(float))); // NaN: unwritten cells show up
+  CHECK(cudaMemset(dC, 0xFF,
+                   hC.size() * sizeof(float))); // NaN: unwritten cells show up
   run_gemm_tiled<32>(dA, dB, dC, M, N, K);
   CHECK(cudaGetLastError());
   CHECK(cudaMemcpy(hC.data(), dC, hC.size() * sizeof(float),
                    cudaMemcpyDeviceToHost));
   bool ok = true;
-  for (size_t i = 0; i < hC.size(); ++i) ok &= hC[i] == want[i];
+  for (size_t i = 0; i < hC.size(); ++i)
+    ok &= hC[i] == want[i];
   std::printf("  %4d x %4d x %4d: %s\n", M, N, K, ok ? "ok" : "WRONG");
   CHECK(cudaFree(dA));
   CHECK(cudaFree(dB));
@@ -147,7 +205,8 @@ int main() {
   CHECK(cudaEventCreate(&stop));
   const int reps = 10;
   CHECK(cudaEventRecord(start));
-  for (int r = 0; r < reps; ++r) run_gemm_tiled<32>(dA, dB, dC, n, n, n);
+  for (int r = 0; r < reps; ++r)
+    run_gemm_tiled<32>(dA, dB, dC, n, n, n);
   CHECK(cudaEventRecord(stop));
   CHECK(cudaEventSynchronize(stop));
   CHECK(cudaGetLastError());

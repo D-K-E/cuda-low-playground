@@ -133,6 +133,44 @@ __global__ void transpose_shared_v2(const float *__restrict__ in,
   }
 }
 
+template <size_t Tile>
+__global__ void transpose_shared_v3(const float *__restrict__ in,
+                                    float *__restrict__ out, int width,
+                                    int height) {
+  // shape of the algorithm
+
+  constexpr int nb_cols_spanned_by_block = Tile;
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int tile_stride = Tile + 1;
+  __shared__ float tile[nb_rows_spanned_by_block * tile_stride];
+
+  int block_start_row = blockIdx.y * nb_rows_spanned_by_block;
+  int block_start_col = blockIdx.x * nb_cols_spanned_by_block;
+
+  // load from in[R][C] to t[ty][tx]
+  for (size_t i = 0; i < nb_rows_spanned_by_block; i += blockDim.y) {
+    int in_r = block_start_row + i + threadIdx.y;
+    int in_c = block_start_col + threadIdx.x;
+    if (in_r < height && in_c < width) {
+      tile[threadIdx.y * tile_stride + threadIdx.x] = in[in_r * width + in_c];
+    }
+  }
+
+  // sync
+  auto block = cg::this_thread_block();
+  cg::sync(block);
+
+  // store to out[C][R] from t[c][r]
+  for (size_t i = 0; i < nb_rows_spanned_by_block; i += blockDim.y) {
+    int out_r = block_start_col + i + threadIdx.y;
+    int out_c = block_start_row + threadIdx.x;
+    if (out_r < width && out_c < height) {
+      out[out_r * height + out_c] =
+          tile[threadIdx.x * tile_stride + threadIdx.y];
+    }
+  }
+}
+
 // TODO v1..v6: see README.md. Each is a kernel plus a run_vN launcher below.
 
 using Launch = void (*)(const float *in, float *out, int n);
