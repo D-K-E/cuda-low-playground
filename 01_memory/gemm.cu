@@ -124,6 +124,70 @@ __global__ void gemm_tiled_v2(const float *__restrict__ A,
   }
 }
 
+template <int Tile>
+__global__ void gemm_tiled_v3(const float *__restrict__ A,
+                              const float *__restrict__ B,
+                              float *__restrict__ C, int M, int N, int K) {
+  // shape of the algorithm
+
+  // divide K to tile phases
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int nb_cols_spanned_by_block = Tile;
+  constexpr int tile_stride = Tile + 1;
+  __shared__ float ta[nb_rows_spanned_by_block * tile_stride];
+  __shared__ float tb[nb_rows_spanned_by_block * tile_stride];
+
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int bx = blockIdx.x;
+  int by = blockIdx.y;
+
+  int row = by * nb_rows_spanned_by_block;
+  int col = bx * nb_cols_spanned_by_block;
+
+  // iterate over each k phase
+  int nb_phases = (K + Tile - 1) / Tile;
+
+  auto block = cg::this_thread_block();
+
+  for (size_t i = 0; i < nb_phases; i++) {
+    // load from A[M][K] to ta[ty][tx]
+    int k = i * Tile;
+    int r_a = row + ty;
+    int c_a = k + tx;
+    if (r_a < M && c_a < K) {
+      ta[ty * tile_stride + tx] = A[r_a * K + c_a];
+    } else {
+      ta[ty * tile_stride + tx] = 0.f;
+    }
+    // load from B[K][N] to tb[ty][tx]
+    int r_b = k + ty;
+    int c_b = col + tx;
+    if (r_b < K && c_b < N) {
+      tb[ty * tile_stride + tx] = B[r_b * N + c_b];
+    } else {
+      tb[ty * tile_stride + tx] = 0.f;
+    }
+    // sync
+    cg::sync(block);
+    // iterate over ta and tb and accumulate the result
+    for (size_t j = 0; j < Tile; j++) {
+      int ta_r = ty;
+      int ta_c = j;
+      int tb_r = j;
+      int tb_c = tx;
+      acc += ta[ta_r * tile_stride + ta_c] * tb[tb_r * tile_stride + tb_c];
+    }
+    // sync
+    cg::sync(block);
+  }
+
+  // store to C[M][N]
+  if (row < M && col < N) {
+    C[row * N + col] = acc;
+  }
+}
+
 // Launcher: one thread per element of C, one (Tile x Tile) block per C tile.
 // Tile * Tile threads per block, so Tile <= 32.
 template <int Tile>
