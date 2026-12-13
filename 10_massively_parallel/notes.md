@@ -112,3 +112,5 @@ the first one is a true dependency. The second one is a false dependency. The
 writing thread does not have any real dependency to the memory location yet it
 waits.
 
+
+- corner trick

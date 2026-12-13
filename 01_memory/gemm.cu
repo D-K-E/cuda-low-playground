@@ -149,6 +149,7 @@ __global__ void gemm_tiled_v3(const float *__restrict__ A,
   int nb_phases = (K + Tile - 1) / Tile;
 
   auto block = cg::this_thread_block();
+  float acc = 0.f;
 
   for (size_t i = 0; i < nb_phases; i++) {
     // load from A[M][K] to ta[ty][tx]
@@ -183,21 +184,188 @@ __global__ void gemm_tiled_v3(const float *__restrict__ A,
   }
 
   // store to C[M][N]
-  if (row < M && col < N) {
-    C[row * N + col] = acc;
+  int r_c = row + ty;
+  int c_c = col + tx;
+  if (r_c < M && c_c < N) {
+    C[r_c * N + c_c] = acc;
   }
 }
 
-// Launcher: one thread per element of C, one (Tile x Tile) block per C tile.
+template <int Tile>
+__global__ void gemm_tiled_v4(const float *__restrict__ A,
+                              const float *__restrict__ B,
+                              float *__restrict__ C, int M, int N, int K) {
+  constexpr int nb_cols_spanned_by_block = Tile;
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int tile_stride = Tile + 1;
+  __shared__ float ta[Tile * tile_stride];
+  __shared__ float tb[Tile * tile_stride];
+
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int bx = blockIdx.x;
+  int by = blockIdx.y;
+
+  int block_row0 = by * nb_rows_spanned_by_block;
+  int block_col0 = bx * nb_cols_spanned_by_block;
+
+  // phase from K/tile
+  int nb_phases = (K + Tile - 1) / Tile;
+
+  auto block = cg::this_thread_block();
+  float acc = 0.f;
+
+  for (size_t i = 0; i < nb_phases; i++) {
+    // k from phase
+    int k = i * Tile;
+    // load from A[M][K] to ta[ty][tx]
+    int r_a = block_row0 + ty;
+    int c_a = k + tx;
+    if (r_a < M && c_a < K) {
+      ta[ty * tile_stride + tx] = A[r_a * K + c_a];
+    } else {
+      ta[ty * tile_stride + tx] = 0.f;
+    }
+
+    // load from  B[K][N] to tb[ty][tx]
+    int brow = k + ty;
+    int bcol = block_col0 + tx;
+    if (brow < K && bcol < N) {
+      tb[ty * tile_stride + tx] = B[brow * N + bcol];
+    } else {
+      tb[ty * tile_stride + tx] = 0.f;
+    }
+
+    // sync
+    cg::sync(block);
+
+    // accumulate
+    for (size_t j = 0; j < Tile; j++) {
+      int ta_c = j;
+      int tb_r = j;
+      acc += ta[ty * tile_stride + ta_c] * tb[tb_r * tile_stride + tx];
+    }
+
+    // sync
+    cg::sync(block);
+  }
+
+  // store to C
+  int r_c = block_row0 + ty;
+  int c_c = block_col0 + tx;
+  if (r_c < M && c_c < N) {
+    C[r_c * N + c_c] = acc;
+  }
+}
+
+template <int Tile>
+__global__ void gemm_tiled_v5_B_column_major(const float *__restrict__ A,
+                                             const float *__restrict__ B,
+                                             float *__restrict__ C, int M,
+                                             int N, int K) {
+  constexpr int nb_cols_spanned_by_block = Tile;
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int tile_stride = Tile + 1;
+  __shared__ float ta[Tile * tile_stride];
+  __shared__ float tb[Tile * tile_stride];
+
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int bx = blockIdx.x;
+  int by = blockIdx.y;
+
+  int block_row0 = by * nb_rows_spanned_by_block;
+  int block_col0 = bx * nb_cols_spanned_by_block;
+
+  // phase from K/tile
+  int nb_phases = (K + Tile - 1) / Tile;
+
+  auto block = cg::this_thread_block();
+  float acc = 0.f;
+
+  for (size_t i = 0; i < nb_phases; i++) {
+    // k from phase
+    int k = i * Tile;
+    // load from A[M][K] to ta[ty][tx]
+    int r_a = block_row0 + ty;
+    int c_a = k + tx;
+    if (r_a < M && c_a < K) {
+      ta[ty * tile_stride + tx] = A[r_a * K + c_a];
+    } else {
+      ta[ty * tile_stride + tx] = 0.f;
+    }
+
+    // load from column major B[K][N] to tb[tx][ty]
+    // the index math is B[bcol * K + brow]
+    int brow = tx + k;
+    int bcol = block_col0 + ty;
+    if (brow < K && bcol < N) {
+      tb[tx * tile_stride + ty] = B[bcol * K + brow];
+    } else {
+      tb[tx * tile_stride + ty] = 0.f;
+    }
+
+    // sync
+    cg::sync(block);
+
+    // accumulate
+    for (size_t j = 0; j < Tile; j++) {
+      int ta_c = j;
+      int tb_r = j;
+      acc += ta[ty * tile_stride + ta_c] * tb[tb_r * tile_stride + tx];
+    }
+
+    // sync
+    cg::sync(block);
+  }
+
+  // store to C
+  int r_c = block_row0 + ty;
+  int c_c = block_col0 + tx;
+  if (r_c < M && c_c < N) {
+    C[r_c * N + c_c] = acc;
+  }
+}
+
+// Launchers: one thread per element of C, one (Tile x Tile) block per C tile.
+// grid.x walks the columns of C (N), grid.y walks the rows (M).
 // Tile * Tile threads per block, so Tile <= 32.
+#define GEMM_LAUNCH_SHAPE(Tile)                                                \
+  static_assert(Tile * Tile <= 1024, "block would exceed 1024 threads");       \
+  dim3 block(Tile, Tile);                                                      \
+  dim3 grid((N + Tile - 1) / Tile, (M + Tile - 1) / Tile)
+
 template <int Tile>
 static void run_gemm_tiled(const float *A, const float *B, float *C, int M,
                            int N, int K) {
-  static_assert(Tile * Tile <= 1024, "block would exceed 1024 threads");
-  dim3 block(Tile, Tile);
-  dim3 grid((N + Tile - 1) / Tile, (M + Tile - 1) / Tile);
+  GEMM_LAUNCH_SHAPE(Tile);
   gemm_tiled<Tile><<<grid, block>>>(A, B, C, M, N, K);
 }
+
+template <int Tile>
+static void run_gemm_tiled_v3(const float *A, const float *B, float *C, int M,
+                              int N, int K) {
+  GEMM_LAUNCH_SHAPE(Tile);
+  gemm_tiled_v3<Tile><<<grid, block>>>(A, B, C, M, N, K);
+}
+
+template <int Tile>
+static void run_gemm_tiled_v4(const float *A, const float *B, float *C, int M,
+                              int N, int K) {
+  GEMM_LAUNCH_SHAPE(Tile);
+  gemm_tiled_v4<Tile><<<grid, block>>>(A, B, C, M, N, K);
+}
+
+// B must be column-major (B[n * K + k]).
+template <int Tile>
+static void run_gemm_tiled_v5(const float *A, const float *B, float *C, int M,
+                              int N, int K) {
+  GEMM_LAUNCH_SHAPE(Tile);
+  gemm_tiled_v5_B_column_major<Tile><<<grid, block>>>(A, B, C, M, N, K);
+}
+
+using GemmLauncher = void (*)(const float *, const float *, float *, int, int,
+                              int);
 
 // CPU reference, accumulated in double.
 static void gemm_cpu(const std::vector<float> &A, const std::vector<float> &B,
@@ -212,7 +380,9 @@ static void gemm_cpu(const std::vector<float> &A, const std::vector<float> &B,
 }
 
 // Runs one shape on the GPU, compares with the CPU, returns true if it matches.
-static bool check_shape(int M, int N, int K) {
+// If b_col_major, B is converted to column-major before the launch.
+static bool check_shape(const char *name, GemmLauncher launch, bool b_col_major,
+                        int M, int N, int K) {
   std::vector<float> hA(size_t(M) * K), hB(size_t(K) * N), hC(size_t(M) * N),
       want(size_t(M) * N);
   // Small integers: every product and partial sum is exact in float, so the
@@ -222,6 +392,13 @@ static bool check_shape(int M, int N, int K) {
   for (size_t i = 0; i < hB.size(); ++i)
     hB[i] = float(int(i % 7) - 3);
   gemm_cpu(hA, hB, want, M, N, K);
+  if (b_col_major) {
+    std::vector<float> hB_cm(hB.size());
+    for (int k = 0; k < K; ++k)
+      for (int n = 0; n < N; ++n)
+        hB_cm[size_t(n) * K + k] = hB[size_t(k) * N + n];
+    hB = hB_cm;
+  }
 
   float *dA, *dB, *dC;
   CHECK(cudaMalloc(&dA, hA.size() * sizeof(float)));
@@ -233,14 +410,15 @@ static bool check_shape(int M, int N, int K) {
                    cudaMemcpyHostToDevice));
   CHECK(cudaMemset(dC, 0xFF,
                    hC.size() * sizeof(float))); // NaN: unwritten cells show up
-  run_gemm_tiled<32>(dA, dB, dC, M, N, K);
+  launch(dA, dB, dC, M, N, K);
   CHECK(cudaGetLastError());
   CHECK(cudaMemcpy(hC.data(), dC, hC.size() * sizeof(float),
                    cudaMemcpyDeviceToHost));
   bool ok = true;
   for (size_t i = 0; i < hC.size(); ++i)
     ok &= hC[i] == want[i];
-  std::printf("  %4d x %4d x %4d: %s\n", M, N, K, ok ? "ok" : "WRONG");
+  std::printf("  %-6s %4d x %4d x %4d: %s\n", name, M, N, K,
+              ok ? "ok" : "WRONG");
   CHECK(cudaFree(dA));
   CHECK(cudaFree(dB));
   CHECK(cudaFree(dC));
@@ -250,10 +428,19 @@ static bool check_shape(int M, int N, int K) {
 int main() {
   bool ok = true;
   // ragged in every direction, K not a multiple of Tile, and an exact fit
-  ok &= check_shape(70, 45, 33);
-  ok &= check_shape(1, 1, 1);
-  ok &= check_shape(64, 64, 64);
-  ok &= check_shape(100, 37, 129);
+  const int shapes[][3] = {{70, 45, 33}, {1, 1, 1}, {64, 64, 64}, {100, 37, 129}};
+  struct Version {
+    const char *name;
+    GemmLauncher launch;
+    bool b_col_major;
+  };
+  const Version versions[] = {{"v1", run_gemm_tiled<32>, false},
+                              {"v3", run_gemm_tiled_v3<32>, false},
+                              {"v4", run_gemm_tiled_v4<32>, false},
+                              {"v5", run_gemm_tiled_v5<32>, true}};
+  for (const Version &v : versions)
+    for (const auto &sh : shapes)
+      ok &= check_shape(v.name, v.launch, v.b_col_major, sh[0], sh[1], sh[2]);
 
   // timing on a large square problem
   const int n = 1024;

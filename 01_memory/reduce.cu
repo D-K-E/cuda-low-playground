@@ -350,6 +350,64 @@ __global__ void reduce_v8d(const float *in, float *out, int n) {
   // assign to out
 }
 
+template <size_t NbWarpPerBlock>
+__global__ void reduce_v8e(const float *in, float *out, int n) {
+  // shape of the algorithm
+
+  float s = 0.f;
+  int bdx = blockDim.x;
+  int stride = gridDim.x * bdx;
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int tid = blockIdx.x * bdx + tx;
+  // grid stride to fill the warp
+  for (size_t i = tid; i < n; i += stride) {
+    s += in[i];
+  }
+
+  constexpr int warp_size = 32;
+  auto block = cg::this_thread_block();
+  auto g = block.tiled_partition<warp_size>(block);
+
+  // aggregate the sum at first lane
+  for (size_t i = warp_size / 2; i > 0; i /= 2) {
+    s += g.shfl_down(s, i);
+  }
+
+  // load aggregated value to shared memory so that all threads in block
+  // can see it
+  __shared__ float warp_sums[NbWarpPerBlock];
+  int lane = tx % warp_size;
+  int warp_id = tx / warp_size;
+  if (lane == 0) {
+    warp_sums[warp_id] = s;
+  }
+
+  // sync
+  cg::sync(block);
+
+  // sum shared block using block stride
+  if (warp_id == 0) {
+    float bsum = 0.f;
+    int bstride = warp_size;
+    int nb_warps = blockDim.x / warp_size;
+    for (size_t i = lane; i < nb_warps; i += warp_size) {
+      bsum += warp_sums[lane];
+    }
+    for (size_t j = warp_size / 2; j > 0; j /= 2) {
+      bsum += g.shfl_down(bsum, j);
+    }
+
+    if (lane == 0) {
+      // add to out at first warp
+      atomicAdd(out, bsum);
+
+      // if we want a partial sum
+      // out[blockIdx.x] = bsum;
+    }
+  }
+}
+
 template <size_t MaxNbWarpsPerBlock>
 __global__ void reduce_v8e(const float *__restrict__ in,
                            float *__restrict__ out, int n) {
