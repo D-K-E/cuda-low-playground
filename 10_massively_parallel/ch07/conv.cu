@@ -57,10 +57,10 @@ __global__ void conv3D(const Float *__restrict__ filter,
                        const Float *__restrict__ in, Float *__restrict__ out,
                        const int width, const int height, const int depth,
                        const int r_x, const int r_y, const int r_z) {
-  // out_{y,x} = \sum_{j=-r_y}^{r_y} \sum_{k=-r_x}^{r_x} f_{j+r_y, k+r_x} *
-  // N_{y+j, x+k}
+  // out_{z,y,x} = \sum_{z'=-r_z}^{r_z} \sum_{j=-r_y}^{r_y} \sum_{k=-r_x}^{r_x}
+  //   f_{z'+r_z, j+r_y, k+r_x} * N_{z+z', y+j, x+k}
 
-  // filter size 2*r_z + 1, 2*r_y + 1, 2*r_x+1
+  // filter size 2*r_z + 1, 2*r_y + 1, 2*r_x+1, layout [z][y][x]
   int tidx = blockIdx.x * blockDim.x + threadIdx.x;
   int tidy = blockIdx.y * blockDim.y + threadIdx.y;
   int tidz = blockIdx.z * blockDim.z + threadIdx.z;
@@ -235,5 +235,85 @@ __global__ void conv2D_tiled_v1(const float *__restrict__ A,
     }
     // store to B[Height][Width]
     B[row * width + col] = s;
+  }
+}
+
+const int FilterRZ = 3;
+constexpr int FilterDepth = FilterRZ * 2 + 1;
+constexpr int OutTileDimZ = 12;
+constexpr int InTileDimZ = OutTileDimZ + 2 * FilterRZ;
+__constant__ float F_c2[FilterRow * FilterCol * FilterDepth];
+
+__global__ void conv3D_tiled_v1(const float *__restrict__ A,
+                                float *__restrict__ B, const int width,
+                                const int height, const int depth) {
+
+  // assumptions
+  // blockDim.x == input tile x
+  // blockDim.y == input tile y
+  // blockDim.z == input tile z
+  int bd = blockIdx.z * OutTileDimZ;
+  int by = blockIdx.y * OutTileDimY;
+  int bx = blockIdx.x * OutTileDimX;
+
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int tz =
+      threadIdx.z; // a coordinate in blockDim.z needs to be converted to out
+
+  // find col,row, depth in output
+  int out_d = bd + tz - 2 * FilterRZ;
+  int out_r = by + ty - 2 * FilterRY;
+  int out_c = bx + tx - 2 * FilterRX;
+
+  //
+  __shared__ float ta[InTileDimZ * (InTileDimY + 1) * (InTileDimX + 1)];
+
+  // load A[depth][height][width] to ta[tz][ty][tx]
+  bool out_d_cond = out_d >= 0 && out_d < depth;
+  bool out_r_cond = out_r >= 0 && out_r < height;
+  bool out_c_cond = out_c >= 0 && out_c < width;
+  bool ta_x = tx < InTileDimX;
+  bool ta_y = ty < InTileDimY;
+  bool ta_z = tz < InTileDimZ;
+  if (out_d_cond && out_r_cond && out_c_cond && ta_x && ta_y && ta_z) {
+    int idx_z = tz * (InTileDimY + 1);
+    int idx_y = idx_z + ty;
+    int idx = idx_y * (InTileDimX + 1) + tx;
+    ta[idx] = A[(out_d * height + out_r) * width + out_c];
+  }
+
+  // sync
+  auto block = cg::this_thread_block();
+  cg::sync(block);
+
+  // if output tile coordinates
+  int tile_z = tz - 2 * FilterRZ;
+  int tile_r = tx - 2 * FilterRX;
+  int tile_y = ty - 2 * FilterRY;
+  ta_z = tile_z >= 0 && tile_z <= OutTileDimZ;
+  ta_x = tile_x >= 0 && tile_x <= OutTileDimX;
+  ta_y = tile_y >= 0 && tile_y <= OutTileDimY;
+  if (ta_z && ta_y && ta_x) {
+    float s = 0.f;
+    // do the sum aggregation for filter and tile multiplication
+    for (int x = -FilterRX; x < FilterRX; x += 1) {
+      int fx = x + FilterRX;
+      for (int y = -FilterRY; y < FilterRY; y += 1) {
+        int fy = y + FilterRX;
+        for (int z = -FilterRZ; z < FilterRZ; z += 1) {
+          int fz = z + FilterRZ;
+          float f = F_c2[(fz * FilterY + fy) * FilterX + fx];
+          float t = ta[((tile_z + z) * (InTileDimY + 1) + tile_y + y) *
+                           (InTileDimX + 1) +
+                       tile_x + x];
+          s += f * t;
+        }
+      }
+    }
+    // store B[depth][row][col] = sum
+    if (out_d_cond && out_r_cond && out_c_cond) {
+      B[(out_d * height + out_r) * width + out_c] = s;
+    }
   }
 }
