@@ -181,27 +181,37 @@ __constant__ float F_c[FilterRow * FilterCol];
 __global__ void conv2D_tiled_v1(const float *__restrict__ A,
                                 float *__restrict__ B, const int width,
                                 const int height) {
+  // shape
 
-  // shape of the algorithm
+  // assuming blockDim == input tile
+  int by = blockIdx.y;
+  int bx = blockIdx.x;
 
-  // find col, row in out tile
-  int bx = blockIdx.x * OutTileDimX;
-  int by = blockIdx.y * OutTileDimY;
-  int ty = threadIdx.y;
-  int tx = threadIdx.x;
+  int ty = threadIdx.y; // in input tile coordinate space
+  int tx = threadIdx.x; // in input tile coordinate space
 
-  int in_r = by + ty;
-  int in_c = bx + tx;
-  int row = in_r - FilterRadiusY;
-  int col = in_c - FilterRadiusX;
+  int out_row_start = by * OutTileDimY;
+  int out_col_start = bx * OutTileDimX;
 
+  // find input tile coordinates from output tile block
+  int irow = out_row_start + ty;
+  int icol = out_col_start + tx;
+
+  // transform input tile coordinates to output tile coordinates
+  int row = irow - FilterRY;
+  int col = icol - FilterRX;
+
+  // ta
   constexpr int tile_stride = InTileDimX + 1;
   __shared__ float ta[InTileDimY * tile_stride];
 
-  // load A[Height][Width] into ta[ty][tx]
-  if (row >= 0 && row < height && col >= 0 && col < width) {
-    float a = A[row * width + col];
-    ta[ty * tile_stride + tx] = a;
+  // load A to ta using input tile coordinates
+  bool cond_row = row >= 0 && row < height;
+  bool cond_col = col >= 0 && col < width;
+  bool cond_tx = tx < InTileDimX;
+  bool cond_ty = ty < InTileDimY;
+  if (cond_row && cond_col && cond_tx && cond_ty) {
+    ta[ty * tile_stride + tx] = A[row * width + col];
   } else {
     ta[ty * tile_stride + tx] = 0.f;
   }
@@ -210,31 +220,35 @@ __global__ void conv2D_tiled_v1(const float *__restrict__ A,
   auto block = cg::this_thread_block();
   cg::sync(block);
 
-  // find where input tile coordinates correspond to in output tile coordinates
-  int outTileRow = ty - FilterRadiusY;
-  int outTileCol = tx - FilterRadiusX;
-  if (outTileRow >= 0 && outTileRow < OutTileDimY && outTileCol >= 0 &&
-      outTileCol < OutTileDimX && col < width && row < height) {
-    float s = 0.f;
+  // find output tile coordinates
+  int tile_r = ty - FilterRY;
+  int tile_c = tx - FilterRX;
+  bool cond_tr = tile_r >= 0 && tile_r < OutTileDimY;
+  bool cond_tc = tile_c >= 0 && tile_c < OutTileDimX;
 
-    // for coordinates corresponding to output tile
-    // do the aggregation for conv from filter and input tile
-    for (int x = -FilterRX; x < FilterRX; x += 1) {
+  // if in output tile space
+  if (cond_tr && cond_tc) {
+    float s = 0.f;
+    // do the accumulation op
+    for (int x = -FilterRX; x <= FilterRX; x += 1) {
       int fx = x + FilterRX;
-      int tile_x = tx + x;
-      for (int y = -FilterRY; y < FilterRY; y += 1) {
+      bool cond_fx = fx < OutTileDimX;
+      int ta_x = tx + x;
+      bool cond_tax = ta_x >= 0 && ta_x < InTileDimX;
+      for (int y = -FilterRY; y <= FilterRY; y += 1) {
         int fy = y + FilterRY;
-        int tile_y = ty + y;
-        if (tile_x >= 0 && tile_x < InTileDimX && tile_y >= 0 &&
-            tile_y < InTileDimY && fy >= 0 && fy < FilterRow && fx >= 0 &&
-            fx < FilterCol) {
-          float f = F_c[fy * FilterCol + x];
-          s += f * ta[tile_y * tile_stride + tile_x];
+        bool cond_fy = fy < OutTileDimY;
+        int ta_y = ty + y;
+        bool cond_tay = ta_y >= 0 && ta_y < InTileDimY;
+        if (cond_fx && cond_tax && cond_fy && cond_tay) {
+          s += F_c[fy * FilterCol + fx] * ta[ta_y * tile_stride + ta_x];
         }
       }
     }
-    // store to B[Height][Width]
-    B[row * width + col] = s;
+    // store in B
+    if (cond_row && cond_col) {
+      B[row * width + col] = s;
+    }
   }
 }
 
@@ -247,73 +261,91 @@ __constant__ float F_c2[FilterRow * FilterCol * FilterDepth];
 __global__ void conv3D_tiled_v1(const float *__restrict__ A,
                                 float *__restrict__ B, const int width,
                                 const int height, const int depth) {
+  // shape
 
-  // assumptions
-  // blockDim.x == input tile x
-  // blockDim.y == input tile y
-  // blockDim.z == input tile z
-  int bd = blockIdx.z * OutTileDimZ;
-  int by = blockIdx.y * OutTileDimY;
-  int bx = blockIdx.x * OutTileDimX;
+  // assuming blockDim == input tile
+  int bz = blockIdx.z;
+  int by = blockIdx.y;
+  int bx = blockIdx.x;
 
-  int tx = threadIdx.x;
-  int ty = threadIdx.y;
-  int tz =
-      threadIdx.z; // a coordinate in blockDim.z needs to be converted to out
+  int tz = threadIdx.z; // in input tile coordinate space
+  int ty = threadIdx.y; // in input tile coordinate space
+  int tx = threadIdx.x; // in input tile coordinate space
 
-  // find col,row, depth in output
-  int out_d = bd + tz - 2 * FilterRZ;
-  int out_r = by + ty - 2 * FilterRY;
-  int out_c = bx + tx - 2 * FilterRX;
+  int out_depth_start = bz * OutTileDimZ;
+  int out_row_start = by * OutTileDimY;
+  int out_col_start = bx * OutTileDimX;
 
-  //
-  __shared__ float ta[InTileDimZ * (InTileDimY + 1) * (InTileDimX + 1)];
+  // find input tile coordinates from output tile block
+  int idepth = out_depth_start + tz;
+  int irow = out_row_start + ty;
+  int icol = out_col_start + tx;
 
-  // load A[depth][height][width] to ta[tz][ty][tx]
-  bool out_d_cond = out_d >= 0 && out_d < depth;
-  bool out_r_cond = out_r >= 0 && out_r < height;
-  bool out_c_cond = out_c >= 0 && out_c < width;
-  bool ta_x = tx < InTileDimX;
-  bool ta_y = ty < InTileDimY;
-  bool ta_z = tz < InTileDimZ;
-  if (out_d_cond && out_r_cond && out_c_cond && ta_x && ta_y && ta_z) {
-    int idx_z = tz * (InTileDimY + 1);
-    int idx_y = idx_z + ty;
-    int idx = idx_y * (InTileDimX + 1) + tx;
-    ta[idx] = A[(out_d * height + out_r) * width + out_c];
+  // transform input tile coordinates to output tile coordinates
+  int d = idepth - FilterRZ;
+  int row = irow - FilterRY;
+  int col = icol - FilterRX;
+
+  // ta
+  constexpr int tile_stride_x = InTileDimX + 1;
+  constexpr int tile_stride_y = InTileDimY + 1;
+  __shared__ float ta[InTileDimZ * tile_stride_y * tile_stride_x];
+
+  // load A to ta using input tile coordinates
+  bool cond_depth = d >= 0 && d < depth;
+  bool cond_row = row >= 0 && row < height;
+  bool cond_col = col >= 0 && col < width;
+  bool cond_tx = tx < InTileDimX;
+  bool cond_ty = ty < InTileDimY;
+  bool cond_tz = tz < InTileDimZ;
+  if (cond_depth && cond_row && cond_col && cond_tx && cond_ty && cond_tz) {
+    ta[(tz * tile_stride_y + ty) * tile_stride_x + tx] =
+        A[(d * height + row) * width + col];
+  } else {
+    ta[(tz * tile_stride_y + ty) * tile_stride_x + tx] = 0.f;
   }
 
   // sync
   auto block = cg::this_thread_block();
   cg::sync(block);
 
-  // if output tile coordinates
-  int tile_z = tz - 2 * FilterRZ;
-  int tile_r = tx - 2 * FilterRX;
-  int tile_y = ty - 2 * FilterRY;
-  ta_z = tile_z >= 0 && tile_z <= OutTileDimZ;
-  ta_x = tile_x >= 0 && tile_x <= OutTileDimX;
-  ta_y = tile_y >= 0 && tile_y <= OutTileDimY;
-  if (ta_z && ta_y && ta_x) {
+  // find output tile coordinates
+  int tile_d = tz - FilterRZ;
+  int tile_r = ty - FilterRY;
+  int tile_c = tx - FilterRX;
+  bool cond_td = tile_d >= 0 && tile_d < OutTileDimZ;
+  bool cond_tr = tile_r >= 0 && tile_r < OutTileDimY;
+  bool cond_tc = tile_c >= 0 && tile_c < OutTileDimX;
+
+  // if in output tile space
+  if (cond_tr && cond_tc && cond_td) {
     float s = 0.f;
-    // do the sum aggregation for filter and tile multiplication
-    for (int x = -FilterRX; x < FilterRX; x += 1) {
+    // do the accumulation op
+    for (int x = -FilterRX; x <= FilterRX; x += 1) {
       int fx = x + FilterRX;
-      for (int y = -FilterRY; y < FilterRY; y += 1) {
-        int fy = y + FilterRX;
-        for (int z = -FilterRZ; z < FilterRZ; z += 1) {
+      bool cond_fx = fx < OutTileDimX;
+      int ta_x = tx + x;
+      bool cond_tax = ta_x >= 0 && ta_x < InTileDimX;
+      for (int y = -FilterRY; y <= FilterRY; y += 1) {
+        int fy = y + FilterRY;
+        bool cond_fy = fy < OutTileDimY;
+        int ta_y = ty + y;
+        bool cond_tay = ta_y >= 0 && ta_y < InTileDimY;
+        for (int z = -FilterRZ; z <= FilterRZ; z += 1) {
           int fz = z + FilterRZ;
-          float f = F_c2[(fz * FilterY + fy) * FilterX + fx];
-          float t = ta[((tile_z + z) * (InTileDimY + 1) + tile_y + y) *
-                           (InTileDimX + 1) +
-                       tile_x + x];
-          s += f * t;
+          bool cond_fz = fz < OutTileDimZ;
+          int ta_z = tz + z;
+          if (cond_fx && cond_tax && cond_fy && cond_tay) {
+            float f = F_c2[(fz * FilterRow + fy) * FilterCol + fx];
+            float t = ta[(ta_z * tile_stride_y + ta_y) * tile_stride_x + ta_x];
+            s += f * t;
+          }
         }
       }
     }
-    // store B[depth][row][col] = sum
-    if (out_d_cond && out_r_cond && out_c_cond) {
-      B[(out_d * height + out_r) * width + out_c] = s;
+    // store in B
+    if (cond_row && cond_col && cond_depth) {
+      B[(d * height + row) * width + col] = s;
     }
   }
 }

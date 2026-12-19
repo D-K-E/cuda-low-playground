@@ -327,6 +327,76 @@ __global__ void gemm_tiled_v5_B_column_major(const float *__restrict__ A,
   }
 }
 
+template <int Tile>
+__global__ void gemm_tiled_v6(const float *__restrict__ A,
+                              const float *__restrict__ B,
+                              float *__restrict__ C, int M, int N, int K) {
+  // shape of the algo
+  constexpr int nb_rows_spanned_by_block = Tile;
+  constexpr int nb_cols_spanned_by_block = Tile;
+
+  // find output indices
+  int by = blockIdx.y * nb_rows_spanned_by_block;
+  int bx = blockIdx.x * nb_cols_spanned_by_block;
+
+  int ty = threadIdx.y;
+  int tx = threadIdx.x;
+
+  int row = by + ty;
+  int col = bx + tx;
+
+  // find phases
+  int nb_phases = (K + Tile - 1) / Tile;
+
+  constexpr int tile_stride = Tile + 1;
+  __shared__ float ta[Tile * tile_stride];
+  __shared__ float tb[Tile * tile_stride];
+
+  auto block = cg::this_thread_block();
+
+  float s = 0.f;
+
+  // iterate over phases of K
+  for (int i = 0; i < nb_phases; i++) {
+    int kstart = i * Tile;
+
+    // load A[M][K] to ta[ty][tx+k]
+    int r_a = row;
+    int c_a = kstart + tx;
+    if (r_a < M && c_a < K) {
+      ta[ty * tile_stride + tx] = A[r_a * K + c_a];
+    } else {
+      ta[ty * tile_stride + tx] = 0.f;
+    }
+    // load B[K][N] to tb[ty+k][tx]
+    int r_b = kstart + ty;
+    int c_b = col;
+    if (r_b < K && c_b < N) {
+      tb[ty * tile_stride + tx] = B[r_b * N + c_b];
+    } else {
+      tb[ty * tile_stride + tx] = 0.f;
+    }
+    // sync
+    cg::sync(block);
+
+    // do the accumulation
+    for (size_t j = 0; j < Tile; j++) {
+      int r_ta = ty;
+      int c_ta = j;
+      int r_tb = j;
+      int c_tb = tx;
+      s += ta[r_ta * tile_stride + c_ta] * tb[r_tb * tile_stride + c_tb];
+    }
+    // sync
+    cg::sync(block);
+  }
+
+  // store to C[M][N]
+  if (row < M && col < N) {
+    C[row * N + col] = s;
+  }
+}
+
 // Launchers: one thread per element of C, one (Tile x Tile) block per C tile.
 // grid.x walks the columns of C (N), grid.y walks the rows (M).
 // Tile * Tile threads per block, so Tile <= 32.
@@ -428,7 +498,8 @@ static bool check_shape(const char *name, GemmLauncher launch, bool b_col_major,
 int main() {
   bool ok = true;
   // ragged in every direction, K not a multiple of Tile, and an exact fit
-  const int shapes[][3] = {{70, 45, 33}, {1, 1, 1}, {64, 64, 64}, {100, 37, 129}};
+  const int shapes[][3] = {
+      {70, 45, 33}, {1, 1, 1}, {64, 64, 64}, {100, 37, 129}};
   struct Version {
     const char *name;
     GemmLauncher launch;
