@@ -466,6 +466,23 @@ __global__ void reduce_v8e(const float *__restrict__ in,
   }
 }
 
+template <size_t MaxNbWarpsPerBlock>
+__global__ void reduce_v8e(const float *__restrict__ in,
+                           float *__restrict__ out, int n) {
+  // shape of the algorithm
+
+  // grid stride to variable
+
+  // gather warp to lane
+
+  // load each warp to shared memory
+
+  // sum shared memory (it represents block sum) using block stride
+
+  // store the result to out using atomic add or if
+  // it is partial block sum use blockidx
+}
+
 // TODO v1..v6: see README.md. Each is a kernel plus a run_vN launcher below.
 
 using Launch = void (*)(const float *in, float *out, int n);
