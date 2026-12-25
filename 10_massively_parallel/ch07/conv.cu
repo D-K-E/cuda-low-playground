@@ -349,3 +349,71 @@ __global__ void conv3D_tiled_v1(const float *__restrict__ A,
     }
   }
 }
+constexpr int FilterRx = 1;
+constexpr int FilterRy = 1;
+
+constexpr int FilterRow = FilterRX * 2 + 1;
+constexpr int FilterCol = FilterRY * 2 + 1;
+__constant__ float F_c3[FilterRow * FilterCol];
+template <int FilterRX = FilterRx, int FilterRY = FilterRy, int OutTileDimX = 8,
+          int OutTileDimY = 4>
+__global__ void conv2D_tiled_v2(const float *__restrict__ A,
+                                float *__restrict__ B, const int width,
+                                const int height) {
+  constexpr int InTileDimX = OutTileDimX + 2 * FilterRX;
+  constexpr int InTileDimY = OutTileDimY + 2 * FilterRX;
+  constexpr int TileStride = InTileDimX + 1;
+
+  // assuming blockDim == input tile
+  __shared__ float tile[InTileDimY * TileStride];
+
+  // find block in out tile and in tile space
+  int by = blockIdx.y * OutTileDimY;
+  int bx = blockIdx.x * OutTileDimX;
+
+  int tx = threadIdx.x; // in input tile coordinates
+  int ty = threadIdx.y;
+
+  int oty = ty - FilterRY;
+  int otx = tx - FilterRX;
+
+  int row = by + oty;
+  int col = bx + otx;
+
+  // load to tile
+  bool row_load_condition = row >= 0 && row < height;
+  bool col_load_condition = col >= 0 && col < width;
+  bool tile_c_condition = tx < InTileDimX;
+  bool tile_r_condition = ty < InTileDimY;
+  if (row_load_condition && col_load_condition && tile_c_condition &&
+      tile_r_condition) {
+    tile[ty * TileStride + tx] = data[row * width + col];
+  } else {
+    tile[ty * TileStride + tx] = 0.f; // ghost tiles
+  }
+
+  // sync
+  auto block = cg::this_thread_block();
+  cg::sync(block);
+
+  // do the op
+  bool tile_row_store_condition = oty >= 0 && oty < OutTileDimY;
+  bool tile_col_store_condition = otx >= 0 && otx < OutTileDimX;
+  if (tile_row_store_condition && tile_col_store_condition) {
+    float s = 0.f;
+    // store
+    for (int x = -FilterRX; x <= FilterRX; x += 1) {
+      int fx = x + FilterRX;
+      int ta_x = tx + x;
+
+      for (int y = -FilterRY; y <= FilterRY; y += 1) {
+        int fy = y + FilterRY;
+        int ta_y = ty + y;
+        s += F_c3[fy * FilterCol + fx] * tile[ta_y * TileStride + ta_x];
+      }
+    }
+    if (row_load_condition && col_load_condition) {
+      out[row * width + col] = s;
+    }
+  }
+}

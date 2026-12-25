@@ -131,9 +131,10 @@ __global__ void
 stencil_3d_tiled_thread_coarsening(const float *__restrict__ data,
                                    float *__restrict__ out, const int depth,
                                    const int height, const int width) {
-  constexpr int InTileDimDepth = OutTileDimDepth + 2 * FilterRZ + 1;
-  constexpr int InTileDimRow = OutTileDimRow + 2 * FilterRY + 1;
-  constexpr int InTileDimCol = OutTileDimCol + 2 * FilterRX + 1;
+  constexpr int InTileDimDepth = OutTileDimDepth + 2 * FilterRZ;
+  constexpr int InTileDimRow = OutTileDimRow + 2 * FilterRY;
+  constexpr int InTileDimCol = OutTileDimCol + 2 * FilterRX;
+  constexpr int TileStride = InTileDimCol + 1;
 
   int by = blockIdx.y * OutTileDimRow;
   int bx = blockIdx.x * OutTileDimCol;
@@ -142,19 +143,184 @@ stencil_3d_tiled_thread_coarsening(const float *__restrict__ data,
   int ty = threadIdx.y; // assuming blockDim is sized as input tile
   int tx = threadIdx.x;
 
-  int oty = ty - FilterRY;
+  int oty = ty - FilterRY;    // output coordinate space
+  int otx = tx - FilterRX;    // output coordinate space
+  int row = by + oty;         // output coordinate space
+  int col = bx + otx;         // output coordinate space
+  int current_z = bz;         // z start in current
+  int prev_z = current_z - 1; // previous z start
+
+  // load previous and current layer to shared memory
+  bool z_previous_load_condition = prev_z >= 0 && prev_z < depth;
+  bool row_load_condition = row >= 0 && row < height;
+  bool col_load_condition = col >= 0 && col < width;
+  bool z_current_load_condition = current_z >= 0 && current_z < depth;
+
+  __shared__ float prev_smm[InTileDimRow * TileStride];
+  __shared__ float current_smm[InTileDimRow * TileStride];
+  __shared__ float next_smm[InTileDimRow * TileStride];
+  auto block = cg::this_thread_block();
+  if (z_previous_load_condition && row_load_condition && col_load_condition) {
+    size_t zyidx = prev_z * height + row;
+    prev_smm[ty * TileStride + tx] = data[zyidx * width + col];
+  }
+  if (z_current_load_condition && row_load_condition && col_load_condition) {
+    size_t zyidx = current_z * height + row;
+    current_smm[ty * TileStride + tx] = data[zyidx * width + col];
+  }
+  float c0 = 0.f;
+  float c1 = -0.5f;
+  float c2 = 0.5f;
+  float c3 = -0.5f;
+  float c4 = 0.5f;
+  float c5 = -0.5f;
+  float c6 = 0.5f;
+
+  // iterate over z axis using out tile dimension as in
+  for (z = current_z; z < current_z + OutTileDimDepth; z++) {
+    size_t next_z = z + 1;
+    bool z_next_load_condition = next_z >= 0 && next_z < depth;
+    // load the next layer to shared memory
+    if (z_next_load_condition && row_load_condition && col_load_condition) {
+      size_t zyidx = next_z * height + row;
+      next_smm[ty * TileStride + tx] = data[zyidx * width + col];
+    }
+    cg::sync(block);
+
+    // do the stencil op
+    bool row_store_condition = row >= 1 && row < height - 1;
+    bool col_store_condition = col >= 1 && col < width - 1;
+    bool z_store_condition = z >= 1 && z < depth - 1;
+    bool out_tile_row_condition = oty >= 0 && oty < OutTileDimRow;
+    bool out_tile_col_condition = otx >= 0 && otx < OutTileDimCol;
+    if (row_store_condition && col_store_condition && z_store_condition &&
+        out_tile_col_condition && out_tile_row_condition) {
+      float d0 = current_smm[ty * TileStride + tx];
+      float d1 = current_smm[(ty + 1) * TileStride + tx];
+      float d2 = current_smm[(ty - 1) * TileStride + tx];
+      float d3 = current_smm[ty * TileStride + tx + 1];
+      float d4 = current_smm[ty * TileStride + tx - 1];
+      float d5 = prev_smm[ty * TileStride + tx];
+      float d6 = next_smm[ty * TileStride + tx];
+      float dc0 = d0 * c0;
+      float dc1 = d1 * c1;
+      float dc2 = d2 * c2;
+      float dc3 = d3 * c3;
+      float dc4 = d4 * c4;
+      float dc5 = d5 * c5;
+      float dc6 = d6 * c6;
+      size_t zyidx = z * height + row;
+      out[zyidx * width + col] = dc0 + dc1 + dc2 + dc3 + dc4 + dc5 + dc6;
+    }
+    cg::sync(block);
+    // replace the previous buffer with current buffer
+    prev_smm[ty * TileStride + tx] = current_smm[ty * TileStride + tx];
+    // replace the next buffer with current buffer
+    current_smm[ty * TileStride + tx] = next_smm[ty * TileStride + tx];
+  }
+}
+
+// stencil with thread coarsening
+template <int FilterRZ = 1, int FilterRY = 1, int FilterRX = 1,
+          int OutTileDimDepth = 32, int OutTileDimRow = 8,
+          int OutTileDimCol = 4>
+__global__ void stencil_3d_registered_thread_coarsening(
+    const float *__restrict__ data, float *__restrict__ out, const int depth,
+    const int height, const int width) {
+  //
+  constexpr int InTileDimRow = OutTileDimRow + 2 * FilterRY;
+  constexpr int InTileDimCol = OutTileDimCol + 2 * FilterRX;
+  constexpr int TileStride = InTileDimCol + 1;
+
+  // blockDim == input tile
+  int bz = blockIdx.z * OutTileDimDepth;
+  int by = blockIdx.y * OutTileDimRow;
+  int bx = blockIdx.x * OutTileDimCol;
+
+  //
+  int ty = threadIdx.y; // in input tile space
+  int tx = threadIdx.x;
+
+  int oty = ty - FilterRY; // in output tile space
   int otx = tx - FilterRX;
   int row = by + oty;
   int col = bx + otx;
 
-  // load previous and current layer to shared memory
+  __shared__ float current_smm[InTileDimRow * TileStride];
 
-  // iterate over z axis using out tile dimension as in
-  // for z = bz; i < bz+OutTileDimDepth; i++
+  // load to shared memory
+  bool row_load_condition = row >= 0 && row < height;
+  bool col_load_condition = col >= 0 && col < width;
 
-  // under iter:
-  // load the next layer to shared memory
-  // do the stencil op
-  // replace the previous buffer with current buffer
-  // replace the next buffer with current buffer
+  int zstart = bz;
+  int prev_z = zstart - 1;
+  bool prev_z_load_condition = prev_z >= 0 && prev_z < depth;
+  float previous_z;
+  if (prev_z_load_condition && row_load_condition && col_load_condition) {
+    size_t zyidx = prev_z * height + row;
+    previous_z = data[zyidx + col];
+  }
+
+  float current_z;
+  bool curr_z_load_condition = zstart >= 0 && zstart < depth;
+  if (curr_z_load_condition && row_load_condition && col_load_condition) {
+    size_t zyidx = zstart * height + row;
+    current_z = data[zyidx + col];
+    current_smm[ty * TileStride + tx] = current_z;
+  }
+  int zend = zstart + OutTileDimDepth;
+
+  auto block = cg::this_thread_block();
+
+  float next_z;
+
+  // store conditions
+  bool row_store_condition = row >= 1 && row < height - 1;
+  bool col_store_condition = col >= 1 && col < width - 1;
+  bool tile_row_condition = oty >= 0 && oty < OutTileDimRow;
+  bool tile_col_condition = otx >= 0 && otx < OutTileDimCol;
+
+  float c0 = 0.f;
+  float c1 = -0.5f;
+  float c2 = 0.5f;
+  float c3 = -0.5f;
+  float c4 = 0.5f;
+  float c5 = -0.5f;
+  float c6 = 0.5f;
+
+  for (int z = ztart; z < zend; z++) {
+    int nz = zstart + 1;
+    bool next_z_load_condition = nz >= 0 && nz < depth;
+    if (next_z_load_condition && row_load_condition && col_load_condition) {
+      size_t zyidx = zstart * height + row;
+      next_z = data[zyidx + col];
+    }
+    cg::sync(block);
+
+    //
+    bool z_store_condition = z >= 1 && z < depth - 1;
+    if (row_store_condition && col_store_condition && tile_row_condition &&
+        tile_col_condition) {
+      float d0 = current_z;
+      float d1 = current_smm[(ty + 1) * TileStride + tx];
+      float d2 = current_smm[(ty - 1) * TileStride + tx];
+      float d3 = current_smm[ty * TileStride + tx + 1];
+      float d4 = current_smm[ty * TileStride + tx - 1];
+      float d5 = previous_z;
+      float d6 = next_z;
+      float dc0 = d0 * c0;
+      float dc1 = d1 * c1;
+      float dc2 = d2 * c2;
+      float dc3 = d3 * c3;
+      float dc4 = d4 * c4;
+      float dc5 = d5 * c5;
+      float dc6 = d6 * c6;
+      size_t zyidx = z * height + row;
+      out[zyidx * width + col] = dc0 + dc1 + dc2 + dc3 + dc4 + dc5 + dc6;
+    }
+    cg::sync(block);
+    previous_z = current_z;
+    current_z = next_z;
+    current_smm[ty * TileStride + tx] = current_z;
+  }
 }
