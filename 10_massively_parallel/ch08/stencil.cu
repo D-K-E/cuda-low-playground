@@ -2,6 +2,10 @@
 
 #include <cooperative_groups.h>
 
+#include "../../common/bench.cuh"
+#include <cstdio>
+#include <vector>
+
 namespace cg = cooperative_groups;
 
 __device__ int idx_3d(int z, int y, int x, const int depth, const int height,
@@ -50,7 +54,7 @@ __global__ void basic_stencil_3d(const float *__restrict__ data,
     float d4 = at_3d(data, out_z, out_y + 1, out_x, depth, height, width);
     float d5 = at_3d(data, out_z - 1, out_y, out_x, depth, height, width);
     float d6 = at_3d(data, out_z + 1, out_y, out_x, depth, height, width);
-    float idx_out = idx_3d(out_z, out_y, out_x, depth, height, width);
+    int idx_out = idx_3d(out_z, out_y, out_x, depth, height, width);
     out[idx_out] =
         c0 * d0 + c1 * d1 + c2 * d2 + c3 * d3 + c4 * d4 + c5 * d5 + c6 * d6;
   }
@@ -103,7 +107,7 @@ __global__ void tiled_stencil_2d(const float *__restrict__ data,
   bool col_store_conditions = col >= 1 && col < width - 1;
   bool tile_row_conditions = oty >= 0 && oty < OutTileDimRow;
   bool tile_col_conditions = otx >= 0 && otx < OutTileDimCol;
-  float c0 = 0.f;
+  float c0 = 1.0f;
   float c1 = -0.5f;
   float c2 = 0.5f;
   float c3 = -0.5f;
@@ -131,7 +135,6 @@ __global__ void
 stencil_3d_tiled_thread_coarsening(const float *__restrict__ data,
                                    float *__restrict__ out, const int depth,
                                    const int height, const int width) {
-  constexpr int InTileDimDepth = OutTileDimDepth + 2 * FilterRZ;
   constexpr int InTileDimRow = OutTileDimRow + 2 * FilterRY;
   constexpr int InTileDimCol = OutTileDimCol + 2 * FilterRX;
   constexpr int TileStride = InTileDimCol + 1;
@@ -168,7 +171,7 @@ stencil_3d_tiled_thread_coarsening(const float *__restrict__ data,
     size_t zyidx = current_z * height + row;
     current_smm[ty * TileStride + tx] = data[zyidx * width + col];
   }
-  float c0 = 0.f;
+  float c0 = 1.0f;
   float c1 = -0.5f;
   float c2 = 0.5f;
   float c3 = -0.5f;
@@ -177,8 +180,8 @@ stencil_3d_tiled_thread_coarsening(const float *__restrict__ data,
   float c6 = 0.5f;
 
   // iterate over z axis using out tile dimension as in
-  for (z = current_z; z < current_z + OutTileDimDepth; z++) {
-    size_t next_z = z + 1;
+  for (int z = current_z; z < current_z + OutTileDimDepth; z++) {
+    int next_z = z + 1;
     bool z_next_load_condition = next_z >= 0 && next_z < depth;
     // load the next layer to shared memory
     if (z_next_load_condition && row_load_condition && col_load_condition) {
@@ -196,10 +199,10 @@ stencil_3d_tiled_thread_coarsening(const float *__restrict__ data,
     if (row_store_condition && col_store_condition && z_store_condition &&
         out_tile_col_condition && out_tile_row_condition) {
       float d0 = current_smm[ty * TileStride + tx];
-      float d1 = current_smm[(ty + 1) * TileStride + tx];
-      float d2 = current_smm[(ty - 1) * TileStride + tx];
-      float d3 = current_smm[ty * TileStride + tx + 1];
-      float d4 = current_smm[ty * TileStride + tx - 1];
+      float d1 = current_smm[ty * TileStride + tx - 1];
+      float d2 = current_smm[ty * TileStride + tx + 1];
+      float d3 = current_smm[(ty - 1) * TileStride + tx];
+      float d4 = current_smm[(ty + 1) * TileStride + tx];
       float d5 = prev_smm[ty * TileStride + tx];
       float d6 = next_smm[ty * TileStride + tx];
       float dc0 = d0 * c0;
@@ -255,24 +258,24 @@ __global__ void stencil_3d_registered_thread_coarsening(
   int zstart = bz;
   int prev_z = zstart - 1;
   bool prev_z_load_condition = prev_z >= 0 && prev_z < depth;
-  float previous_z;
+  float previous_z = 0.f;
   if (prev_z_load_condition && row_load_condition && col_load_condition) {
     size_t zyidx = prev_z * height + row;
-    previous_z = data[zyidx + col];
+    previous_z = data[zyidx * width + col];
   }
 
-  float current_z;
+  float current_z = 0.f;
   bool curr_z_load_condition = zstart >= 0 && zstart < depth;
   if (curr_z_load_condition && row_load_condition && col_load_condition) {
     size_t zyidx = zstart * height + row;
-    current_z = data[zyidx + col];
+    current_z = data[zyidx * width + col];
     current_smm[ty * TileStride + tx] = current_z;
   }
   int zend = zstart + OutTileDimDepth;
 
   auto block = cg::this_thread_block();
 
-  float next_z;
+  float next_z = 0.f;
 
   // store conditions
   bool row_store_condition = row >= 1 && row < height - 1;
@@ -280,7 +283,7 @@ __global__ void stencil_3d_registered_thread_coarsening(
   bool tile_row_condition = oty >= 0 && oty < OutTileDimRow;
   bool tile_col_condition = otx >= 0 && otx < OutTileDimCol;
 
-  float c0 = 0.f;
+  float c0 = 1.0f;
   float c1 = -0.5f;
   float c2 = 0.5f;
   float c3 = -0.5f;
@@ -288,24 +291,25 @@ __global__ void stencil_3d_registered_thread_coarsening(
   float c5 = -0.5f;
   float c6 = 0.5f;
 
-  for (int z = ztart; z < zend; z++) {
-    int nz = zstart + 1;
+  for (int z = zstart; z < zend; z++) {
+    int nz = z + 1;
     bool next_z_load_condition = nz >= 0 && nz < depth;
+    next_z = 0.f;
     if (next_z_load_condition && row_load_condition && col_load_condition) {
-      size_t zyidx = zstart * height + row;
-      next_z = data[zyidx + col];
+      size_t zyidx = nz * height + row;
+      next_z = data[zyidx * width + col];
     }
     cg::sync(block);
 
     //
     bool z_store_condition = z >= 1 && z < depth - 1;
-    if (row_store_condition && col_store_condition && tile_row_condition &&
-        tile_col_condition) {
+    if (z_store_condition && row_store_condition && col_store_condition &&
+        tile_row_condition && tile_col_condition) {
       float d0 = current_z;
-      float d1 = current_smm[(ty + 1) * TileStride + tx];
-      float d2 = current_smm[(ty - 1) * TileStride + tx];
-      float d3 = current_smm[ty * TileStride + tx + 1];
-      float d4 = current_smm[ty * TileStride + tx - 1];
+      float d1 = current_smm[ty * TileStride + tx - 1];
+      float d2 = current_smm[ty * TileStride + tx + 1];
+      float d3 = current_smm[(ty - 1) * TileStride + tx];
+      float d4 = current_smm[(ty + 1) * TileStride + tx];
       float d5 = previous_z;
       float d6 = next_z;
       float dc0 = d0 * c0;
@@ -323,4 +327,104 @@ __global__ void stencil_3d_registered_thread_coarsening(
     current_z = next_z;
     current_smm[ty * TileStride + tx] = current_z;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Host harness: ./stencil [W H D]   (defaults 53 61 67; REPS=n for timed launches)
+// Every kernel is checked against ONE CPU reference built from the coefficients
+// of basic_stencil_3d (kC below). Only the interior [1, dim-1) is defined; the
+// border of the output stays 0 and must still be 0 afterwards.
+// A kernel that hardcodes different coefficients (e.g. c0 = 0 or flipped signs)
+// FAILS here on purpose: fix the kernel, or change kC if the change is intended.
+// The tile constants below must match the kernels' template arguments.
+// ---------------------------------------------------------------------------
+// order: centre, x-1, x+1, y-1, y+1, z-1, z+1
+static const float kC[7] = {1.0f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f};
+
+static void stencil3d_cpu(const std::vector<float> &in, std::vector<float> &out,
+                          int D, int H, int W) {
+  auto at = [&](int z, int y, int x) { return in[((size_t)z * H + y) * W + x]; };
+  for (int z = 1; z < D - 1; z++)
+    for (int y = 1; y < H - 1; y++)
+      for (int x = 1; x < W - 1; x++)
+        out[((size_t)z * H + y) * W + x] =
+            kC[0] * at(z, y, x) + kC[1] * at(z, y, x - 1) + kC[2] * at(z, y, x + 1) +
+            kC[3] * at(z, y - 1, x) + kC[4] * at(z, y + 1, x) +
+            kC[5] * at(z - 1, y, x) + kC[6] * at(z + 1, y, x);
+}
+
+// 5-point version for the 2D kernel: same coefficients, no z terms
+static void stencil2d_cpu(const std::vector<float> &in, std::vector<float> &out,
+                          int H, int W) {
+  for (int y = 1; y < H - 1; y++)
+    for (int x = 1; x < W - 1; x++)
+      out[(size_t)y * W + x] =
+          kC[0] * in[(size_t)y * W + x] + kC[1] * in[(size_t)y * W + x - 1] +
+          kC[2] * in[(size_t)y * W + x + 1] + kC[3] * in[(size_t)(y - 1) * W + x] +
+          kC[4] * in[(size_t)(y + 1) * W + x];
+}
+
+static int cdiv(int a, int b) { return (a + b - 1) / b; }
+
+int main(int argc, char **argv) {
+  int W = argc > 1 ? std::atoi(argv[1]) : 53;
+  int H = argc > 2 ? std::atoi(argv[2]) : 61;
+  int D = argc > 3 ? std::atoi(argv[3]) : 67;
+
+  cudaDeviceProp prop;
+  CHECK(cudaGetDeviceProperties(&prop, 0));
+  std::printf("%s, peak DRAM %.1f GB/s\n", prop.name, peak_dram_gbs());
+  bool all = true;
+
+  // ---- 2D ----------------------------------------------------------------
+  {
+    const size_t n = (size_t)W * H;
+    auto in = random_vec(n, 1);
+    std::vector<float> ref(n, 0.f);
+    stencil2d_cpu(in, ref, H, W);
+    float *d_in = to_device(in), *d_out = device_alloc(n);
+    const double flops = 9.0 * n, bytes = 8.0 * n;
+    std::printf("-- 2D, %d x %d\n", W, H);
+    all &= check_and_time("tiled_stencil_2d<4,8,1,1>", d_out, ref, flops, bytes, 0x00, [&] {
+      constexpr int OutRow = 4, OutCol = 8, RY = 1, RX = 1;
+      dim3 b(OutCol + 2 * RX, OutRow + 2 * RY), g(cdiv(W, OutCol), cdiv(H, OutRow));
+      tiled_stencil_2d<OutRow, OutCol, RY, RX><<<g, b>>>(d_in, d_out, 1, H, W);
+    });
+    CHECK(cudaFree(d_in)); CHECK(cudaFree(d_out));
+  }
+
+  // ---- 3D ----------------------------------------------------------------
+  {
+    const size_t n = (size_t)W * H * D;
+    auto in = random_vec(n, 2);
+    std::vector<float> ref(n, 0.f);
+    stencil3d_cpu(in, ref, D, H, W);
+    float *d_in = to_device(in), *d_out = device_alloc(n);
+    const double flops = 13.0 * n, bytes = 8.0 * n;
+    std::printf("-- 3D, %d x %d x %d\n", W, H, D);
+
+    all &= check_and_time("basic_stencil_3d", d_out, ref, flops, bytes, 0x00, [&] {
+      dim3 b(32, 4, 2), g(cdiv(W, 32), cdiv(H, 4), cdiv(D, 2));
+      basic_stencil_3d<<<g, b>>>(d_in, d_out, D, H, W);
+    });
+
+    // thread coarsening along z: block = (InCol, InRow), z walked in a loop
+    constexpr int RZ = 1, RY = 1, RX = 1, OutDepth = 32, OutRow = 8, OutCol = 4;
+    dim3 b(OutCol + 2 * RX, OutRow + 2 * RY);
+    dim3 g(cdiv(W, OutCol), cdiv(H, OutRow), cdiv(D, OutDepth));
+    all &= check_and_time("stencil_3d_tiled_thread_coarsening", d_out, ref, flops,
+                          bytes, 0x00, [&] {
+      stencil_3d_tiled_thread_coarsening<RZ, RY, RX, OutDepth, OutRow, OutCol>
+          <<<g, b>>>(d_in, d_out, D, H, W);
+    });
+    all &= check_and_time("stencil_3d_registered_thread_coarsening", d_out, ref,
+                          flops, bytes, 0x00, [&] {
+      stencil_3d_registered_thread_coarsening<RZ, RY, RX, OutDepth, OutRow, OutCol>
+          <<<g, b>>>(d_in, d_out, D, H, W);
+    });
+    CHECK(cudaFree(d_in)); CHECK(cudaFree(d_out));
+  }
+
+  std::printf(all ? "ALL PASS\n" : "SOME FAILED\n");
+  return all ? 0 : 1;
 }

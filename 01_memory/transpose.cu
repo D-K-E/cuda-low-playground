@@ -1,11 +1,10 @@
-// reduce: sum n floats; times each version and prints effective bandwidth.
-// Usage: ./reduce [n]   (default 2^24)
-#include "../common/check.cuh"
+// transpose: naive vs shared-memory tiled (padded) versions, checked against a CPU transpose
+// on ragged shapes, then timed. Usage: ./transpose   (REPS=n sets the timed launches)
+#include "../common/bench.cuh"
 #include <cooperative_groups.h>
 #include <cstdlib>
 #include <vector>
 
-// v0: one atomicAdd per element. Correct and slow: the baseline.
 namespace cg = cooperative_groups;
 
 __global__ void transpose_naive(const float *in, float *out, int width,
@@ -171,81 +170,38 @@ __global__ void transpose_shared_v3(const float *__restrict__ in,
   }
 }
 
-// TODO v1..v6: see README.md. Each is a kernel plus a run_vN launcher below.
+static int cdiv(int a, int b) { return (a + b - 1) / b; }
 
-using Launch = void (*)(const float *in, float *out, int n);
-struct Version {
-  const char *name;
-  Launch run;
-};
+int main() {
+  // ragged shapes (not multiples of the tile), then a large one for timing
+  const int shapes[][2] = {{1, 1}, {33, 31}, {100, 37}, {1000, 777}, {4096, 4096}};
+  bool all = true;
+  std::printf("peak DRAM %.1f GB/s\n", peak_dram_gbs());
+  for (const auto &sh : shapes) {
+    const int W = sh[0], H = sh[1]; // in is H x W row-major, out is W x H
+    const size_t n = (size_t)W * H;
+    auto in = random_vec(n, 1);
+    std::vector<float> ref(n);
+    for (int r = 0; r < H; r++)
+      for (int c = 0; c < W; c++) ref[(size_t)c * H + r] = in[(size_t)r * W + c];
+    float *d_in = to_device(in), *d_out = device_alloc(n);
+    const double bytes = 8.0 * n;
+    std::printf("-- %d x %d\n", W, H);
 
-static void run_v0(const float *in, float *out, int n) {
-  reduce_v0<<<(n + 255) / 256, 256>>>(in, out, n);
-}
-static void run_v1(const float *in, float *out, int n) {
-  constexpr size_t shared = 32;
-  reduce_v1<shared><<<(n + 255) / 256, 256>>>(in, out, n);
-}
-
-static void run_v3(const float *in, float *out, int n) {
-  constexpr size_t shared = 32;
-  reduce_v3<shared><<<(n + 255) / 256, 256>>>(in, out, n);
-}
-
-static Version versions[] = {
-    {"v0 atomic per element", run_v0},
-};
-
-int main(int argc, char **argv) {
-  int n = argc > 1 ? std::atoi(argv[1]) : 1 << 24;
-
-  // Values -3..3 repeating: every partial sum is a small integer, so float
-  // addition is exact in any order and the result can be compared with ==.
-  std::vector<float> h(n);
-  double want = 0;
-  for (int i = 0; i < n; ++i) {
-    h[i] = float(i % 7) - 3.0f;
-    want += h[i];
+    dim3 block(32, 8); // Tile = 32, blockDim.y = 8: each thread does 4 rows
+    dim3 grid(cdiv(W, 32), cdiv(H, 32));
+    dim3 grid_naive(cdiv(W, 32), cdiv(H, 8)); // one element per thread
+    all &= check_and_time("transpose_naive", d_out, ref, 0, bytes, 0xFF,
+                          [&] { transpose_naive<<<grid_naive, block>>>(d_in, d_out, W, H); });
+    all &= check_and_time("transpose_shared<32>", d_out, ref, 0, bytes, 0xFF,
+                          [&] { transpose_shared<32><<<grid, block>>>(d_in, d_out, W, H); });
+    all &= check_and_time("transpose_shared_v2<32>", d_out, ref, 0, bytes, 0xFF,
+                          [&] { transpose_shared_v2<32><<<grid, block>>>(d_in, d_out, W, H); });
+    all &= check_and_time("transpose_shared_v3<32>", d_out, ref, 0, bytes, 0xFF,
+                          [&] { transpose_shared_v3<32><<<grid, block>>>(d_in, d_out, W, H); });
+    CHECK(cudaFree(d_in));
+    CHECK(cudaFree(d_out));
   }
-
-  float *d_in, *d_out;
-  CHECK(cudaMalloc(&d_in, n * sizeof(float)));
-  CHECK(cudaMalloc(&d_out, sizeof(float)));
-  CHECK(cudaMemcpy(d_in, h.data(), n * sizeof(float), cudaMemcpyHostToDevice));
-
-  cudaEvent_t start, stop;
-  CHECK(cudaEventCreate(&start));
-  CHECK(cudaEventCreate(&stop));
-  double peak = peak_dram_gbs();
-  std::printf("n = %d, peak %.1f GB/s\n", n, peak);
-
-  for (const Version &v : versions) {
-    // One untimed run: checks the result and warms up.
-    float got = 0;
-    CHECK(cudaMemset(d_out, 0, sizeof(float)));
-    v.run(d_in, d_out, n);
-    CHECK(cudaGetLastError());
-    CHECK(cudaMemcpy(&got, d_out, sizeof(float), cudaMemcpyDeviceToHost));
-
-    // Timed runs. The memset is included; it is tiny next to reading n floats.
-    const int reps = 20;
-    CHECK(cudaEventRecord(start));
-    for (int r = 0; r < reps; ++r) {
-      CHECK(cudaMemsetAsync(d_out, 0, sizeof(float)));
-      v.run(d_in, d_out, n);
-    }
-    CHECK(cudaEventRecord(stop));
-    CHECK(cudaEventSynchronize(stop));
-    CHECK(cudaGetLastError());
-    float ms = 0;
-    CHECK(cudaEventElapsedTime(&ms, start, stop));
-    ms /= reps;
-
-    double gbs = n * sizeof(float) / (ms * 1e6);
-    std::printf("%-28s %9.3f ms %8.1f GB/s %5.1f%% of peak  %s\n", v.name, ms,
-                gbs, 100 * gbs / peak, got == want ? "ok" : "WRONG");
-  }
-
-  CHECK(cudaFree(d_in));
-  CHECK(cudaFree(d_out));
+  std::printf(all ? "ALL PASS\n" : "SOME FAILED\n");
+  return all ? 0 : 1;
 }

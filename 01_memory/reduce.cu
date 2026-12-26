@@ -1,9 +1,12 @@
-// reduce: sum n floats; times each version and prints effective bandwidth.
-// Usage: ./reduce [n]   (default 2^24)
-#include "../common/check.cuh"
+// reduce: sum n floats; every version is checked against a CPU sum and timed.
+// Usage: ./reduce [n]   (default 2^24; REPS=n sets the timed launches)
+#include "../common/bench.cuh"
+#include <algorithm>
 #include <cooperative_groups.h>
 #include <cstdlib>
 #include <vector>
+
+namespace cg = cooperative_groups;
 
 // v0: one atomicAdd per element. Correct and slow: the baseline.
 __global__ void reduce_v0(const float *in, float *out, int n) {
@@ -26,13 +29,13 @@ __global__ void reduce_v1(const float *in, float *out, int n) {
 
   //
   for (size_t step = 1; step < blockDim.x; step *= 2) {
-    if (gtid % (2 * step) == 0) {
+    if (tid % (2 * step) == 0) {
       shared[tid] += shared[tid + step];
     }
     __syncthreads();
   }
   if (tid == 0) {
-    out[blockIdx.x] = shared[tid];
+    atomicAdd(out, shared[0]); // or out[blockIdx.x] = shared[0] for a partial sum
   }
 }
 
@@ -49,14 +52,14 @@ __global__ void reduce_v3(const float *in, float *out, int n) {
   __syncthreads();
 
   //
-  for (size_t step = blockDim.x; step > 0; step /= 2) {
+  for (size_t step = blockDim.x / 2; step > 0; step /= 2) {
     if (tid < step) {
       shared[tid] += shared[tid + step];
     }
     __syncthreads();
   }
   if (tid == 0) {
-    out[blockIdx.x] = shared[tid];
+    atomicAdd(out, shared[0]); // or out[blockIdx.x] = shared[0] for a partial sum
   }
 }
 
@@ -69,12 +72,17 @@ __global__ void reduce_v6(const float *in, float *out, int n) {
     s += in[i];
   }
 
-  // warp level sum, so that we have 1 atomic add for block
+  // warp level sum, so that we have 1 atomic add per warp instead of per thread
   // idea is if we can sum all lanes inside a warp, we reduce the number of
   // ops to do sum
+  auto g = cg::tiled_partition<32>(cg::this_thread_block());
+  for (int off = 16; off > 0; off /= 2) {
+    s += g.shfl_down(s, off);
+  }
+  if (g.thread_rank() == 0) {
+    atomicAdd(out, s);
+  }
 }
-
-namespace cg = cooperative_groups;
 
 template <size_t NbWarpPerBlock>
 __global__ void reduce_v7(const float *in, float *out, int n) {
@@ -287,7 +295,7 @@ __global__ void reduce_v8c(const float *in, float *out, int n) {
 
     // store to out
     if (lane == 0) {
-      out[lane] = bsum;
+      atomicAdd(out, bsum); // or out[blockIdx.x] = bsum for a partial sum
     }
   }
 }
@@ -332,7 +340,7 @@ __global__ void reduce_v8d(const float *in, float *out, int n) {
     int stride = warp_size;
     int warp_nb = (blockDim.x + warp_size - 1) / warp_size;
 
-    for (size_t j = lane; j < warp_nb; i += stride) {
+    for (size_t j = lane; j < warp_nb; j += stride) {
       bsum += warp_sums[j];
     }
 
@@ -348,64 +356,6 @@ __global__ void reduce_v8d(const float *in, float *out, int n) {
   }
 
   // assign to out
-}
-
-template <size_t NbWarpPerBlock>
-__global__ void reduce_v8e(const float *in, float *out, int n) {
-  // shape of the algorithm
-
-  float s = 0.f;
-  int bdx = blockDim.x;
-  int stride = gridDim.x * bdx;
-  int tx = threadIdx.x;
-  int ty = threadIdx.y;
-  int tid = blockIdx.x * bdx + tx;
-  // grid stride to fill the warp
-  for (size_t i = tid; i < n; i += stride) {
-    s += in[i];
-  }
-
-  constexpr int warp_size = 32;
-  auto block = cg::this_thread_block();
-  auto g = block.tiled_partition<warp_size>(block);
-
-  // aggregate the sum at first lane
-  for (size_t i = warp_size / 2; i > 0; i /= 2) {
-    s += g.shfl_down(s, i);
-  }
-
-  // load aggregated value to shared memory so that all threads in block
-  // can see it
-  __shared__ float warp_sums[NbWarpPerBlock];
-  int lane = tx % warp_size;
-  int warp_id = tx / warp_size;
-  if (lane == 0) {
-    warp_sums[warp_id] = s;
-  }
-
-  // sync
-  cg::sync(block);
-
-  // sum shared block using block stride
-  if (warp_id == 0) {
-    float bsum = 0.f;
-    int bstride = warp_size;
-    int nb_warps = blockDim.x / warp_size;
-    for (size_t i = lane; i < nb_warps; i += warp_size) {
-      bsum += warp_sums[lane];
-    }
-    for (size_t j = warp_size / 2; j > 0; j /= 2) {
-      bsum += g.shfl_down(bsum, j);
-    }
-
-    if (lane == 0) {
-      // add to out at first warp
-      atomicAdd(out, bsum);
-
-      // if we want a partial sum
-      // out[blockIdx.x] = bsum;
-    }
-  }
 }
 
 template <size_t MaxNbWarpsPerBlock>
@@ -466,98 +416,48 @@ __global__ void reduce_v8e(const float *__restrict__ in,
   }
 }
 
-template <size_t MaxNbWarpsPerBlock>
-__global__ void reduce_v8e(const float *__restrict__ in,
-                           float *__restrict__ out, int n) {
-  // shape of the algorithm
-
-  // grid stride to variable
-
-  // gather warp to lane
-
-  // load each warp to shared memory
-
-  // sum shared memory (it represents block sum) using block stride
-
-  // store the result to out using atomic add or if
-  // it is partial block sum use blockidx
-}
-
-// TODO v1..v6: see README.md. Each is a kernel plus a run_vN launcher below.
-
-using Launch = void (*)(const float *in, float *out, int n);
-struct Version {
-  const char *name;
-  Launch run;
-};
-
-static void run_v0(const float *in, float *out, int n) {
-  reduce_v0<<<(n + 255) / 256, 256>>>(in, out, n);
-}
-static void run_v1(const float *in, float *out, int n) {
-  constexpr size_t shared = 32;
-  reduce_v1<shared><<<(n + 255) / 256, 256>>>(in, out, n);
-}
-
-static void run_v3(const float *in, float *out, int n) {
-  constexpr size_t shared = 32;
-  reduce_v3<shared><<<(n + 255) / 256, 256>>>(in, out, n);
-}
-
-static Version versions[] = {
-    {"v0 atomic per element", run_v0},
-};
+static int cdiv(int a, int b) { return (a + b - 1) / b; }
+static int grid_for(int n, int block, int cap) { return std::min(cdiv(n, block), cap); }
 
 int main(int argc, char **argv) {
   int n = argc > 1 ? std::atoi(argv[1]) : 1 << 24;
 
   // Values -3..3 repeating: every partial sum is a small integer, so float
-  // addition is exact in any order and the result can be compared with ==.
+  // addition is exact in any order and the result can be compared exactly.
   std::vector<float> h(n);
   double want = 0;
   for (int i = 0; i < n; ++i) {
     h[i] = float(i % 7) - 3.0f;
     want += h[i];
   }
+  std::vector<float> ref(1, float(want));
 
-  float *d_in, *d_out;
-  CHECK(cudaMalloc(&d_in, n * sizeof(float)));
-  CHECK(cudaMalloc(&d_out, sizeof(float)));
-  CHECK(cudaMemcpy(d_in, h.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+  float *d_in = to_device(h), *d_out = device_alloc(1);
+  const double bytes = 4.0 * n;
+  std::printf("n = %d, peak %.1f GB/s\n", n, peak_dram_gbs());
+  bool all = true;
+  auto run = [&](const char *name, auto launch) {
+    all &= check_and_time(name, d_out, ref, 0, bytes, 0x00, launch);
+  };
 
-  cudaEvent_t start, stop;
-  CHECK(cudaEventCreate(&start));
-  CHECK(cudaEventCreate(&stop));
-  double peak = peak_dram_gbs();
-  std::printf("n = %d, peak %.1f GB/s\n", n, peak);
-
-  for (const Version &v : versions) {
-    // One untimed run: checks the result and warms up.
-    float got = 0;
-    CHECK(cudaMemset(d_out, 0, sizeof(float)));
-    v.run(d_in, d_out, n);
-    CHECK(cudaGetLastError());
-    CHECK(cudaMemcpy(&got, d_out, sizeof(float), cudaMemcpyDeviceToHost));
-
-    // Timed runs. The memset is included; it is tiny next to reading n floats.
-    const int reps = 20;
-    CHECK(cudaEventRecord(start));
-    for (int r = 0; r < reps; ++r) {
-      CHECK(cudaMemsetAsync(d_out, 0, sizeof(float)));
-      v.run(d_in, d_out, n);
-    }
-    CHECK(cudaEventRecord(stop));
-    CHECK(cudaEventSynchronize(stop));
-    CHECK(cudaGetLastError());
-    float ms = 0;
-    CHECK(cudaEventElapsedTime(&ms, start, stop));
-    ms /= reps;
-
-    double gbs = n * sizeof(float) / (ms * 1e6);
-    std::printf("%-28s %9.3f ms %8.1f GB/s %5.1f%% of peak  %s\n", v.name, ms,
-                gbs, 100 * gbs / peak, got == want ? "ok" : "WRONG");
-  }
+  // one block per 256 elements, no grid stride
+  run("v0 atomic per element", [&] { reduce_v0<<<cdiv(n, 256), 256>>>(d_in, d_out, n); });
+  run("v1 shared tree (interleaved)", [&] { reduce_v1<256><<<cdiv(n, 256), 256>>>(d_in, d_out, n); });
+  run("v3 shared tree (sequential)", [&] { reduce_v3<256><<<cdiv(n, 256), 256>>>(d_in, d_out, n); });
+  // grid-stride versions: capped grid, 256 threads = 8 warps
+  const int g256 = grid_for(n, 256, 1024);
+  run("v6 warp shuffle, atomic/warp", [&] { reduce_v6<8><<<g256, 256>>>(d_in, d_out, n); });
+  run("v7 shuffle + shared", [&] { reduce_v7<8><<<g256, 256>>>(d_in, d_out, n); });
+  run("v8 coalesced_threads", [&] { reduce_v8<8><<<g256, 256>>>(d_in, d_out, n); });
+  run("v8b", [&] { reduce_v8b<8><<<g256, 256>>>(d_in, d_out, n); });
+  run("v8e", [&] { reduce_v8e<8><<<g256, 256>>>(d_in, d_out, n); });
+  // v8c and v8d require 32 warps per block (static_assert), so 1024 threads
+  const int g1024 = grid_for(n, 1024, 512);
+  run("v8c (32 warps)", [&] { reduce_v8c<32><<<g1024, 1024>>>(d_in, d_out, n); });
+  run("v8d (32 warps)", [&] { reduce_v8d<32><<<g1024, 1024>>>(d_in, d_out, n); });
 
   CHECK(cudaFree(d_in));
   CHECK(cudaFree(d_out));
+  std::printf(all ? "ALL PASS\n" : "SOME FAILED\n");
+  return all ? 0 : 1;
 }

@@ -426,6 +426,13 @@ static void run_gemm_tiled_v4(const float *A, const float *B, float *C, int M,
   gemm_tiled_v4<Tile><<<grid, block>>>(A, B, C, M, N, K);
 }
 
+template <int Tile>
+static void run_gemm_tiled_v6(const float *A, const float *B, float *C, int M,
+                              int N, int K) {
+  GEMM_LAUNCH_SHAPE(Tile);
+  gemm_tiled_v6<Tile><<<grid, block>>>(A, B, C, M, N, K);
+}
+
 // B must be column-major (B[n * K + k]).
 template <int Tile>
 static void run_gemm_tiled_v5(const float *A, const float *B, float *C, int M,
@@ -508,7 +515,8 @@ int main() {
   const Version versions[] = {{"v1", run_gemm_tiled<32>, false},
                               {"v3", run_gemm_tiled_v3<32>, false},
                               {"v4", run_gemm_tiled_v4<32>, false},
-                              {"v5", run_gemm_tiled_v5<32>, true}};
+                              {"v5", run_gemm_tiled_v5<32>, true},
+                              {"v6", run_gemm_tiled_v6<32>, false}};
   for (const Version &v : versions)
     for (const auto &sh : shapes)
       ok &= check_shape(v.name, v.launch, v.b_col_major, sh[0], sh[1], sh[2]);
