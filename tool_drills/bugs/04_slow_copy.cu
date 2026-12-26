@@ -12,6 +12,12 @@ __global__ void add_bias(const float *in, const float *bias, float *out, int R, 
   if (r < R && c < C) out[(size_t)r * C + c] = in[(size_t)r * C + c] + bias[c];
 }
 
+__global__ void add_bias_solution(const float *in, const float *bias, float *out, int R, int C) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  int r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r < R && c < C) out[(size_t)r * C + c] = in[(size_t)r * C + c] + bias[c];
+}
+
 int main() {
   const int R = 4096, C = 4096;
   auto in = random_vec((size_t)R * C, 1), bias = random_vec(C, 2);
