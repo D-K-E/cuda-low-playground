@@ -1,16 +1,6 @@
 # Some notes on book
 
-- compute to global memory access ratio tells if it is compute bound or memory
-  bound. Example:
-```
-C[i] = A[i] + B[i];
-```
-store(4byte) = load(4byte) fadd  load(4byte)
-
-so total of 12 bytes of read-write access to global memory and 1 floating
-point operation: 1 flop / 12 byte = 0.083 flop/byte. Assuming the hardware
-limit is 20.0 flop/byte. Since 0.083 is smaller than 20.0, this would be a
-memory bound operation.
+## Terms
 
 - speed of light analysis: we compare the kernel's values against peak
   supported by hardware. For example, a kernel that accessed 12 GB during the
@@ -31,6 +21,65 @@ memory bound operation.
   performance. The more close the point is to the intersection point of lines,
   the more close it is to peak computational throughput and consequently the
   more efficient it is.
+
+- wave: is a group of thread blocks executing at the same time. The ratio of
+  total number of thread blocks in a grid to the number that can execute
+  simultaneously is number of waves
+
+- occupancy: measures how many warps an SM can hold at once.
+- memory-bound: means memory throughput is higher than compute throughput.
+
+- Streaming Multiprocessor (SM)
+
+## Architectural Remarks
+
+On the software side we have:
+
+- Threads
+- Blocks where block dimension equals to the number of threads in that block
+- Grids where grid dimension equals to the number of blocks in that grid
+
+The underlying current that decides number of threads, blocks and grid is:
+- Workload
+
+Number of threads are usually determined by the piece of work. For example, we
+may want to make sure that a thread computes one operation for each pixel of
+an image, so that total number of threads = grid dimension * block dimension
+equals to the size of the image. For example for an image of 640x480 we would
+want grid dimension = number of blocks = 6400 and block dimension = number of
+threads in a block = 48.
+
+On the hardware side:
+
+- streaming processor: these share control logic and memory resources.
+- Streaming Multiprocessor (SM): which contains group of streaming processors
+- GPU Processing Cluster (GPC): which contains group of SMs
+- GPU: which contains GPCs
+
+Threads in the same block are assigned to SM to be executed by streaming
+processors. So the blocks are distributed among SMs.
+Blocks that are in the same thread block cluster are assigned to a GPC. So the
+thread block clusters are distributed among GPCs
+
+Threads in the same block share assets using shared memory.
+Blocks in the same cluster share assets using distributed shared memory.
+
+
+## Tips and Tricks
+
+- compute to global memory access ratio tells if it is compute bound or memory
+  bound. Example:
+```
+C[i] = A[i] + B[i];
+```
+store(4byte) = load(4byte) fadd  load(4byte)
+
+so total of 12 bytes of read-write access to global memory and 1 floating
+point operation: 1 flop / 12 byte = 0.083 flop/byte. Assuming the hardware
+limit is 20.0 flop/byte. Since 0.083 is smaller than 20.0, this would be a
+memory bound operation.
+
+
 
 - register spills to global memory.
 
