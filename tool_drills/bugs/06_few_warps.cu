@@ -17,6 +17,14 @@ __global__ void rotate_in_block(const float *in, float *out, int n) {
   out[i] = scratch[(threadIdx.x + 1) % B];
 }
 
+__global__ void rotate_in_block_solution(const float *in, float *out, int n) {
+  __shared__ float scratch[12 * B];
+  int i = blockIdx.x * B + threadIdx.x;
+  scratch[threadIdx.x] = in[i];
+  __syncthreads();
+  out[i] = scratch[(threadIdx.x + 1) % B];
+}
+
 int main() {
   const int n = 1 << 25; // a multiple of B
   auto in = random_vec(n, 1);

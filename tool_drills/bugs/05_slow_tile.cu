@@ -14,6 +14,14 @@ __global__ void transpose32(const float *in, float *out, int N) {
   int ox = blockIdx.y * 32 + threadIdx.x, oy = blockIdx.x * 32 + threadIdx.y;
   out[(size_t)oy * N + ox] = t[threadIdx.x][threadIdx.y];
 }
+__global__ void transpose32_solution(const float *in, float *out, int N) {
+  __shared__ float t[32][33];
+  int x = blockIdx.x * 32 + threadIdx.x, y = blockIdx.y * 32 + threadIdx.y;
+  t[threadIdx.y][threadIdx.x] = in[(size_t)y * N + x];
+  __syncthreads();
+  int ox = blockIdx.y * 32 + threadIdx.x, oy = blockIdx.x * 32 + threadIdx.y;
+  out[(size_t)oy * N + ox] = t[threadIdx.x][threadIdx.y];
+}
 
 int main() {
   const int N = 4096;
