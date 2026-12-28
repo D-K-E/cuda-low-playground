@@ -95,12 +95,13 @@ __global__ void bev_pool_kernel_v3(int b, int d, int h, int w, int n, int c,
   int index = blockIdx.x;
   if (index >= n_intervals)
     return;
+  int interval_start = interval_starts[index];
+  int interval_length = interval_lengths[index];
+  const int4 cur_geom_feats = geom_feats4[interval_start];
+  const int4 *geom_feats4 = reinterpret_cast<const int4 *>(geom_feats);
+  int x_start = interval_start * c;
   for (int cur_c = threadIdx.x; cur_c < c; cur_c += blockDim.x) {
-    int interval_start = interval_starts[index];
-    int interval_length = interval_lengths[index];
-    const int4 *geom_feats4 = reinterpret_cast<const int4 *>(geom_feats);
-    const int4 cur_geom_feats = geom_feats4[interval_start];
-    const float *cur_x = x + interval_start * c + cur_c;
+    const float *cur_x = x + x_start + cur_c;
     int w_term = cur_geom_feats.w * dhwc;
     int z_term = cur_geom_feats.z * hwc;
     int x_term = cur_geom_feats.x * wc;
@@ -114,15 +115,17 @@ __global__ void bev_pool_kernel_v3(int b, int d, int h, int w, int n, int c,
   }
 }
 
-// v4: v2's per-thread work, but the launch no longer needs c to be a good block size.
-//   block = (tx, ty): tx threads cover a tile of channels, ty intervals share the block
-//   grid  = (ceil(n_intervals / ty), ceil(c / tx)): grid.y walks the channel tiles
-// So c > 1024 works, small c packs several intervals into one block (no 1-warp blocks), and
-// every warp stays inside one interval (tx is a multiple of 32), so its lanes share a trip count.
+// v4: v2's per-thread work, but the launch no longer needs c to be a good block
+// size.
+//   block = (tx, ty): tx threads cover a tile of channels, ty intervals share
+//   the block grid  = (ceil(n_intervals / ty), ceil(c / tx)): grid.y walks the
+//   channel tiles
+// So c > 1024 works, small c packs several intervals into one block (no 1-warp
+// blocks), and every warp stays inside one interval (tx is a multiple of 32),
+// so its lanes share a trip count.
 __global__ void bev_pool_kernel_v4(int b, int d, int h, int w, int n, int c,
                                    long long dhwc, long long hwc, long long wc,
-                                   int n_intervals,
-                                   const float *__restrict__ x,
+                                   int n_intervals, const float *__restrict__ x,
                                    const int *__restrict__ geom_feats,
                                    const int *__restrict__ interval_starts,
                                    const int *__restrict__ interval_lengths,
@@ -231,15 +234,22 @@ void bev_pool_v4(int b, int d, int h, int w, int n, int c, int n_intervals,
                  const float *x, const int *geom_feats,
                  const int *interval_starts, const int *interval_lengths,
                  float *out) {
-  // channel tile: the largest of 256/128/64/32 that divides c, so no lane idles in the last
-  // tile; otherwise round c up to a multiple of 32 (capped at 256) and guard the tail
+  // channel tile: the largest of 256/128/64/32 that divides c, so no lane idles
+  // in the last tile; otherwise round c up to a multiple of 32 (capped at 256)
+  // and guard the tail
   int tx;
-  if (c % 256 == 0)      tx = 256;
-  else if (c % 128 == 0) tx = 128;
-  else if (c % 64 == 0)  tx = 64;
-  else if (c % 32 == 0)  tx = 32;
-  else                   tx = std::min(256, (c + 31) / 32 * 32);
-  int ty = std::max(1, 256 / tx); // pack intervals so a block has about 256 threads
+  if (c % 256 == 0)
+    tx = 256;
+  else if (c % 128 == 0)
+    tx = 128;
+  else if (c % 64 == 0)
+    tx = 64;
+  else if (c % 32 == 0)
+    tx = 32;
+  else
+    tx = std::min(256, (c + 31) / 32 * 32);
+  int ty =
+      std::max(1, 256 / tx); // pack intervals so a block has about 256 threads
   dim3 block(tx, ty, 1);
   dim3 grid((n_intervals + ty - 1) / ty, (c + tx - 1) / tx, 1);
   long long wc = (long long)w * c;
@@ -365,11 +375,14 @@ int main(int argc, char **argv) {
       });
     }
     all &= check_and_time("bev_pool_v3", d_out, ref, flops, bytes, 0x00, [&] {
-      bev_pool_v3(b, d, hw, hw, p.n, c, p.n_intervals, d_x, d_geom, d_starts, d_lens, d_out);
+      bev_pool_v3(b, d, hw, hw, p.n, c, p.n_intervals, d_x, d_geom, d_starts,
+                  d_lens, d_out);
     });
-    all &= check_and_time("bev_pool_v4 (tile + pack)", d_out, ref, flops, bytes, 0x00, [&] {
-      bev_pool_v4(b, d, hw, hw, p.n, c, p.n_intervals, d_x, d_geom, d_starts, d_lens, d_out);
-    });
+    all &= check_and_time("bev_pool_v4 (tile + pack)", d_out, ref, flops, bytes,
+                          0x00, [&] {
+                            bev_pool_v4(b, d, hw, hw, p.n, c, p.n_intervals,
+                                        d_x, d_geom, d_starts, d_lens, d_out);
+                          });
     CHECK(cudaFree(d_x));
     CHECK(cudaFree(d_out));
     CHECK(cudaFree(d_geom));
