@@ -97,8 +97,8 @@ __global__ void bev_pool_kernel_v3(int b, int d, int h, int w, int n, int c,
     return;
   int interval_start = interval_starts[index];
   int interval_length = interval_lengths[index];
-  const int4 cur_geom_feats = geom_feats4[interval_start];
   const int4 *geom_feats4 = reinterpret_cast<const int4 *>(geom_feats);
+  const int4 cur_geom_feats = geom_feats4[interval_start];
   int x_start = interval_start * c;
   for (int cur_c = threadIdx.x; cur_c < c; cur_c += blockDim.x) {
     const float *cur_x = x + x_start + cur_c;
